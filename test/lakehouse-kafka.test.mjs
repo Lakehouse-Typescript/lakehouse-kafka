@@ -561,12 +561,21 @@ test('KafkaJS runner does not commit group offsets when a lakehouse sink fails',
     { adapter: delta, mapRecord: (entry) => ({ delta: entry.offset }) },
   ], 1n);
   const consumer = new FakeKafkaJsConsumer(topic, topic.records);
-  await assert.rejects(runKafkaJsSink(consumer, coordinator),
+  let errorCalls = 0;
+  let reportedError;
+  await assert.rejects(runKafkaJsSink(consumer, coordinator, {
+    onError: (error) => {
+      errorCalls += 1;
+      reportedError = error;
+    },
+  }),
     (error) => error instanceof SinkFanoutError);
   assert.deepEqual(consumer.groupOffsets, [0n]);
   assert.equal(consumer.commitCalls.length, 0);
   assert.equal(consumer.disconnectCalls, 1);
   assert.equal(consumer.listeners.get('group_join').length, 0);
+  assert.equal(errorCalls, 1);
+  assert.ok(reportedError instanceof SinkFanoutError);
 });
 
 test('KafkaJS runner accepts sparse offsets after a committed sink checkpoint', async () => {
@@ -592,6 +601,106 @@ test('KafkaJS runner accepts sparse offsets after a committed sink checkpoint', 
   assert.deepEqual(iceberg.rows, [{ offset: '8' }]);
   assert.equal(iceberg.offsets.get(0), 9n);
   assert.equal(consumer.groupOffsets[0], 9n);
+});
+
+test('KafkaJS runner ignores a cached high watermark after the broker advances', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  const iceberg = new MemorySink('iceberg', events);
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => ({ offset: entry.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, []);
+  let boundsReads = 0;
+  consumer.run = async ({ eachBatch }) => {
+    await consumer.emit('group_join', {
+      payload: { memberAssignment: { orders: [0] } },
+    });
+    for (const entry of topic.produce(2)) {
+      await eachBatch({
+        batch: {
+          topic: 'orders',
+          partition: 0,
+          fetchedOffset: entry.offset.toString(),
+          messages: [{
+            offset: entry.offset.toString(),
+            key: entry.key,
+            value: entry.value,
+          }],
+        },
+        isRunning: () => true,
+        isStale: () => false,
+        resolveOffset: () => {},
+        heartbeat: async () => {},
+      });
+    }
+  };
+
+  await runKafkaJsSink(consumer, coordinator, {
+    maxBatchWaitMs: 0,
+    fetchOffsetBounds: async () => {
+      boundsReads += 1;
+      return [{ partition: 0, low: 0n, high: 0n }];
+    },
+  });
+
+  assert.equal(boundsReads, 1);
+  assert.deepEqual(iceberg.rows, [{ offset: '0' }, { offset: '1' }]);
+  assert.equal(iceberg.offsets.get(0), 2n);
+  assert.equal(consumer.groupOffsets[0], 2n);
+});
+
+test('KafkaJS runner accepts a filtered transaction marker after assignment', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  const entry = record(0, 6);
+  topic.records.push({ ...entry, offset: 6n });
+  topic.nextOffsets[0] = 7n;
+  const iceberg = new MemorySink('iceberg', events);
+  iceberg.offsets.set(0, 5n);
+  iceberg.epoch = 1n;
+  iceberg.initialized = true;
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (value) => ({ offset: value.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, topic.records);
+  consumer.events.END_BATCH_PROCESS = 'end_batch_process';
+  consumer.run = async ({ eachBatch }) => {
+    await consumer.emit('group_join', {
+      payload: { memberAssignment: { orders: [0] } },
+    });
+    await consumer.emit('end_batch_process', {
+      payload: {
+        topic: 'orders',
+        partition: 0,
+        firstOffset: '5',
+        lastOffset: '5',
+        batchSize: 0,
+      },
+    });
+    await eachBatch({
+      batch: {
+        topic: 'orders',
+        partition: 0,
+        fetchedOffset: '6',
+        messages: [{ offset: '6', key: entry.key, value: entry.value }],
+      },
+      isRunning: () => true,
+      isStale: () => false,
+      resolveOffset: () => {},
+      heartbeat: async () => {},
+    });
+  };
+
+  await runKafkaJsSink(consumer, coordinator, { maxBatchWaitMs: 0 });
+
+  assert.equal(consumer.seekCalls.length, 1);
+  assert.equal(consumer.seekCalls[0].offset, '5');
+  assert.deepEqual(iceberg.rows, [{ offset: '6' }]);
+  assert.equal(iceberg.offsets.get(0), 7n);
+  assert.equal(consumer.groupOffsets[0], 7n);
 });
 
 test('KafkaJS runner starts at the retained low watermark for a new source', async () => {

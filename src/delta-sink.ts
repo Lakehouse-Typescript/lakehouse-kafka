@@ -4,6 +4,7 @@ import {
   checkTopicIdentity,
   deltaAppId,
   deltaSourcePrefix,
+  legacyDeltaSourcePrefix,
   offsetBigInt,
   offsetPartition,
   parseDeltaAppId,
@@ -41,19 +42,23 @@ function versionState<Row extends Record<string, unknown>>(
   table: DeltaTableLike<Row>,
   source: ResolvedKafkaSource,
 ): VersionState {
-  const versions = table.transactionVersions(deltaSourcePrefix(source));
+  const prefixes = [deltaSourcePrefix(source), legacyDeltaSourcePrefix(source)]
+    .filter((prefix): prefix is string => prefix !== undefined);
   const parsed: Array<{
     topicIdentity: string;
     writerEpoch: bigint;
     partition: number;
     nextOffset: bigint;
   }> = [];
-  for (const [appId, nextOffset] of versions) {
-    const value = parseDeltaAppId(deltaSourcePrefix(source), appId);
-    if (!value) {
-      continue;
+  for (const prefix of new Set(prefixes)) {
+    const versions = table.transactionVersions(prefix);
+    for (const [appId, nextOffset] of versions) {
+      const value = parseDeltaAppId(prefix, appId);
+      if (!value) {
+        continue;
+      }
+      parsed.push({ ...value, nextOffset });
     }
-    parsed.push({ ...value, nextOffset });
   }
   const nextOffsets = new Map<number, bigint>();
   for (const value of parsed) {
@@ -106,6 +111,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
   private table: DeltaTableLike<Row>;
   private readonly conflictRetries: number;
   private readonly approvedResets = new Set<string>();
+  private operationQueue: Promise<void> = Promise.resolve();
 
   constructor(
     table: DeltaTableLike<Row>,
@@ -132,8 +138,10 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
 
   async checkpoint(source?: ResolvedKafkaSource): Promise<SinkCheckpoint> {
     const resolved = source ?? await this.resolvedSource();
-    this.table = await this.table.latest();
-    return this.checkpointFromCurrentTable(resolved);
+    return this.withOperationLock(async () => {
+      this.table = await this.table.latest();
+      return this.checkpointFromCurrentTable(resolved);
+    });
   }
 
   private async checkpointFromCurrentTable(
@@ -146,7 +154,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       throw new KafkaLakehouseError(
         'UNINITIALIZED_TABLE',
         'The Delta table already has data but no Kafka checkpoint; ' +
-          'set initialization to allow-existing to start a new source at offset 0',
+          'set initialization to allow-existing to start a new source at the configured initial Kafka position',
       );
     }
     const checkpoint: SinkCheckpoint = {
@@ -184,30 +192,47 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       );
     }
     const epoch = normalizedEpoch(writerEpoch);
-    const batch = deduplicateRecordsWithRows<Row>(records, inputRows);
-    const candidates: Candidate<Row>[] = batch.records.map((record, index) => ({
-      record,
-      row: batch.rows[index]!,
-    }));
-    const byPartition = new Map<number, Candidate<Row>[]>();
-    for (const candidate of candidates) {
-      offsetPartition(candidate.record.partition);
-      const bucket = byPartition.get(candidate.record.partition) ?? [];
-      bucket.push(candidate);
-      byPartition.set(candidate.record.partition, bucket);
+    return this.withOperationLock(async () => {
+      const batch = deduplicateRecordsWithRows<Row>(records, inputRows);
+      const candidates: Candidate<Row>[] = batch.records.map((record, index) => ({
+        record,
+        row: batch.rows[index]!,
+      }));
+      const byPartition = new Map<number, Candidate<Row>[]>();
+      for (const candidate of candidates) {
+        offsetPartition(candidate.record.partition);
+        const bucket = byPartition.get(candidate.record.partition) ?? [];
+        bucket.push(candidate);
+        byPartition.set(candidate.record.partition, bucket);
+      }
+      let submittedRows = 0;
+      for (const [partition, partitionBatch] of [...byPartition].sort(([left], [right]) => left - right)) {
+        submittedRows += await this.writePartition(resolved, partition, partitionBatch, epoch);
+      }
+      if (byPartition.size === 0) {
+        this.table = await this.table.latest();
+      }
+      const checkpoint = await this.checkpointFromCurrentTable(resolved);
+      return {
+        checkpoint,
+        insertedRows: submittedRows,
+        commitId: `${resolved.sourceId}|${resolved.topicIdentity}|${[...byPartition.keys()].sort((a, b) => a - b).join(',')}`,
+      };
+    });
+  }
+
+  private async withOperationLock<Result>(operation: () => Promise<Result>): Promise<Result> {
+    const previous = this.operationQueue;
+    let release!: () => void;
+    this.operationQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
     }
-    let submittedRows = 0;
-    for (const [partition, batch] of [...byPartition].sort(([left], [right]) => left - right)) {
-      submittedRows += await this.writePartition(resolved, partition, batch, epoch);
-    }
-    const checkpoint = byPartition.size === 0
-      ? await this.checkpoint(resolved)
-      : await this.checkpointFromCurrentTable(resolved);
-    return {
-      checkpoint,
-      insertedRows: submittedRows,
-      commitId: `${resolved.sourceId}|${resolved.topicIdentity}|${[...byPartition.keys()].sort((a, b) => a - b).join(',')}`,
-    };
   }
 
   private async writePartition(
@@ -226,7 +251,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         throw new KafkaLakehouseError(
           'UNINITIALIZED_TABLE',
           'The Delta table already has data but no Kafka checkpoint; ' +
-            'set initialization to allow-existing to start a new source at offset 0',
+            'set initialization to allow-existing to start a new source at the configured initial Kafka position',
         );
       }
       const checkpoint: SinkCheckpoint = {

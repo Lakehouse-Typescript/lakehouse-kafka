@@ -55,7 +55,11 @@ export interface KafkaJsConsumerLike {
 }
 
 interface KafkaJsEventConsumerLike {
-  readonly events?: { readonly GROUP_JOIN?: string; readonly CRASH?: string };
+  readonly events?: {
+    readonly GROUP_JOIN?: string;
+    readonly END_BATCH_PROCESS?: string;
+    readonly CRASH?: string;
+  };
   on?: (event: string, listener: (event: unknown) => void | Promise<void>) => unknown;
   off?: (event: string, listener: (event: unknown) => void | Promise<void>) => unknown;
   removeListener?: (event: string, listener: (event: unknown) => void | Promise<void>) => unknown;
@@ -148,6 +152,16 @@ function crashPayload(event: unknown): { readonly error?: unknown; readonly rest
   return payload as { readonly error?: unknown; readonly restart?: unknown };
 }
 
+function batchProcessPayload(event: unknown): Record<string, unknown> | undefined {
+  if (typeof event !== 'object' || event === null || !('payload' in event)) {
+    return undefined;
+  }
+  const payload = event.payload;
+  return typeof payload === 'object' && payload !== null
+    ? payload as Record<string, unknown>
+    : undefined;
+}
+
 function minimumCheckpoint(
   checkpoints: ReadonlyMap<string, SinkCheckpoint>,
   partition: number,
@@ -218,6 +232,7 @@ function validateBounds(
   bounds: readonly OffsetBounds[],
   initialOffset: 'earliest' | 'latest',
   initialOffsets?: ReadonlyMap<number, KafkaOffset>,
+  checkHighWatermark = true,
 ): void {
   for (const bound of bounds) {
     const committed = startOffset(
@@ -234,7 +249,7 @@ function validateBounds(
           `but the lowest sink checkpoint is ${committed}`,
       );
     }
-    if (committed > bound.high) {
+    if (checkHighWatermark && committed > bound.high) {
       throw new KafkaLakehouseError(
         'OFFSET_REGRESSION',
         `Partition ${bound.partition} ends at ${bound.high}, ` +
@@ -357,6 +372,23 @@ function createBatchBuffer({
       const records = ready.flatMap(({ records: values }) => values);
       const batchSource = source();
       let result: FanoutResult;
+      const heartbeatPayload = ready[0]?.payload;
+      let heartbeatFailed = false;
+      let heartbeatFailure: unknown;
+      let heartbeatInFlight: Promise<void> | undefined;
+      const heartbeatTimer = setInterval(() => {
+        if (!heartbeatPayload || heartbeatInFlight || heartbeatFailed) {
+          return;
+        }
+        heartbeatInFlight = heartbeatPayload.heartbeat()
+          .catch((error: unknown) => {
+            heartbeatFailed = true;
+            heartbeatFailure = error;
+          })
+          .finally(() => {
+            heartbeatInFlight = undefined;
+          });
+      }, 1_000);
       try {
         result = await sink.processBatch(records, { source: batchSource, checkpoints });
       } catch (error) {
@@ -364,6 +396,14 @@ function createBatchBuffer({
           updateCheckpoints(checkpoints, error.statuses);
         }
         throw error;
+      } finally {
+        clearInterval(heartbeatTimer);
+        if (heartbeatInFlight) {
+          await heartbeatInFlight;
+        }
+      }
+      if (heartbeatFailed) {
+        throw heartbeatFailure;
       }
       updateCheckpoints(checkpoints, result.statuses);
       await onProgress?.(result);
@@ -503,7 +543,7 @@ export async function runKafkaJsSink(
   }
   const initialOffset = options.initialOffset ??
     (options.fromBeginning === false ? 'latest' : 'earliest');
-  const maxBatchWaitMs = options.maxBatchWaitMs ?? 100;
+  const maxBatchWaitMs = options.maxBatchWaitMs ?? 1_000;
   const maxBufferedRecords = options.maxBufferedRecords ?? 5_000;
   const offsetBoundsCheckIntervalMs = options.offsetBoundsCheckIntervalMs ?? 30_000;
   const sourceIdentityCheckIntervalMs = options.sourceIdentityCheckIntervalMs ?? 0;
@@ -544,9 +584,12 @@ export async function runKafkaJsSink(
   }
   const sought = new Set<string>();
   const assignmentStarts = new Map<number, bigint>();
+  const filteredNextOffsets = new Map<number, bigint>();
+  const completedBatchEnds = new Map<number, { batchSize: number; durableNext: bigint }>();
   let assignmentError: unknown;
   let assignmentPromise: Promise<void> = Promise.resolve();
   let removeGroupJoinListener: (() => void) | undefined;
+  let removeBatchProcessListener: (() => void) | undefined;
   let removeCrashListener: (() => void) | undefined;
   let batchBuffer: ReturnType<typeof createBatchBuffer> | undefined;
   let sourceIdentityCheckedAt = Date.now();
@@ -556,6 +599,16 @@ export async function runKafkaJsSink(
     resolveFatalCrash = resolve;
   });
   let hasPrimaryError = false;
+  const reportedErrors = new WeakSet<object>();
+  const notifyError = async (error: unknown): Promise<void> => {
+    if (typeof error === 'object' && error !== null) {
+      if (reportedErrors.has(error)) {
+        return;
+      }
+      reportedErrors.add(error);
+    }
+    await reportError(options.onError, error);
+  };
   try {
     await consumer.connect();
     await consumer.subscribe({
@@ -574,7 +627,13 @@ export async function runKafkaJsSink(
       const fresh = currentBounds !== undefined &&
         Date.now() - boundsRefreshedAt < offsetBoundsCheckIntervalMs;
       if (!force && fresh) {
-        validateBounds(currentCheckpoints, currentBounds!, initialOffset, options.initialOffsets);
+        validateBounds(
+          currentCheckpoints,
+          currentBounds!,
+          initialOffset,
+          options.initialOffsets,
+          false,
+        );
         return currentBounds;
       }
       const request = pendingBoundsRequest ??= options.fetchOffsetBounds(source.topic);
@@ -636,6 +695,7 @@ export async function runKafkaJsSink(
         if (activePartition !== undefined) assigned.add(activePartition);
         assignmentStarts.clear();
         sought.clear();
+        completedBatchEnds.clear();
         for (const partition of assigned) {
           const safeStart = startOffset(
             currentCheckpoints,
@@ -645,6 +705,7 @@ export async function runKafkaJsSink(
             options.initialOffsets?.get(partition),
           );
           assignmentStarts.set(partition, safeStart);
+          filteredNextOffsets.set(partition, safeStart);
           sought.add(`${partition}:${safeStart}`);
           consumer.seek({ topic: source.topic, partition, offset: safeStart.toString() });
         }
@@ -668,6 +729,7 @@ export async function runKafkaJsSink(
           assignmentError = undefined;
           assignmentStarts.clear();
           sought.clear();
+          completedBatchEnds.clear();
           const joiningPartitions = groupAssignment(event, source.topic);
           await refreshSourceIdentity(true, undefined, joiningPartitions);
           const checkpoints = await sink.checkpoints(source);
@@ -682,6 +744,7 @@ export async function runKafkaJsSink(
               options.initialOffsets?.get(partition),
             );
             assignmentStarts.set(partition, safeStart);
+            filteredNextOffsets.set(partition, safeStart);
             const seekKey = `${partition}:${safeStart}`;
             sought.add(seekKey);
             consumer.seek({
@@ -696,7 +759,7 @@ export async function runKafkaJsSink(
           if (managedConsumer && isFatalRunnerError(error)) {
             resolveFatalCrash?.(error);
           }
-          return reportError(options.onError, error);
+          return notifyError(error);
         });
         return assignmentPromise;
       };
@@ -706,13 +769,53 @@ export async function runKafkaJsSink(
         onGroupJoin,
       );
     }
+    const endBatchProcessEvent = eventConsumer.events?.END_BATCH_PROCESS;
+    if (endBatchProcessEvent && eventConsumer.on) {
+      const onEndBatchProcess = (event: unknown) => {
+        const payload = batchProcessPayload(event);
+        if (payload?.topic !== source.topic ||
+          typeof payload.partition !== 'number' ||
+          typeof payload.lastOffset !== 'string' ||
+          typeof payload.batchSize !== 'number') {
+          return;
+        }
+        const partition = payload.partition;
+        const currentPosition = filteredNextOffsets.get(partition);
+        if (currentPosition === undefined) {
+          return;
+        }
+        const filteredNext = offsetBigInt(payload.lastOffset) + 1n;
+        const durableNext = minimumCheckpoint(
+          currentCheckpoints,
+          partition,
+          assignmentStarts.get(partition) ?? 0n,
+        );
+        if (payload.batchSize === 0) {
+          if (payload.firstOffset === currentPosition.toString() && filteredNext > currentPosition) {
+            filteredNextOffsets.set(partition, filteredNext);
+          }
+          return;
+        }
+        const completedBatch = completedBatchEnds.get(partition);
+        completedBatchEnds.delete(partition);
+        if (completedBatch && completedBatch.batchSize === payload.batchSize &&
+          durableNext >= completedBatch.durableNext &&
+          durableNext >= currentPosition && filteredNext > completedBatch.durableNext) {
+          filteredNextOffsets.set(partition, filteredNext);
+        }
+      };
+      removeBatchProcessListener = registerConsumerListener(
+        consumer,
+        endBatchProcessEvent,
+        onEndBatchProcess,
+      );
+    }
     const crashEvent = eventConsumer.events?.CRASH;
     if (managedConsumer && crashEvent && eventConsumer.on) {
       const onCrash = (event: unknown) => {
         const payload = crashPayload(event);
         if (payload?.restart === false) {
-          resolveFatalCrash?.(payload.error ?? new KafkaLakehouseError(
-            'SINK_COMMIT_FAILED',
+          resolveFatalCrash?.(payload.error ?? new Error(
             'KafkaJS stopped after a non-retriable consumer crash',
           ));
         }
@@ -786,7 +889,8 @@ export async function runKafkaJsSink(
                 `after seeking to its initial offset ${safeStart}`,
             );
           }
-          if (fetchedOffset > safeStart && !sought.has(seekKey)) {
+          const filteredNext = filteredNextOffsets.get(batch.partition) ?? safeStart;
+          if (fetchedOffset > safeStart && fetchedOffset > filteredNext && !sought.has(seekKey)) {
             sought.add(seekKey);
             consumer.seek({
               topic: batch.topic,
@@ -795,7 +899,7 @@ export async function runKafkaJsSink(
             });
             return;
           }
-          if (fetchedOffset > safeStart) {
+          if (fetchedOffset > safeStart && fetchedOffset > filteredNext) {
             throw new KafkaLakehouseError(
               'BROKER_OFFSET_AHEAD',
               `KafkaJS still fetches partition ${batch.partition} from ${fetchedOffset} ` +
@@ -807,11 +911,23 @@ export async function runKafkaJsSink(
             return;
           }
           await batchBuffer!.enqueue({ payload, records: recordsFromBatch(batch) });
+          if (isRunning() && !isStale() && sourceIdentityKey(source) === batchSourceKey) {
+            const durableNext = minimumCheckpoint(currentCheckpoints, batch.partition, safeStart);
+            const previousFilteredNext = filteredNextOffsets.get(batch.partition) ?? safeStart;
+            if (durableNext > previousFilteredNext) {
+              filteredNextOffsets.set(batch.partition, durableNext);
+            }
+            completedBatchEnds.set(batch.partition, {
+              batchSize: batch.messages.length,
+              durableNext,
+            });
+          }
         } catch (error) {
           if (managedConsumer && isFatalRunnerError(error)) {
             resolveFatalCrash?.(error);
             return;
           }
+          await notifyError(error);
           throw error;
         }
       },
@@ -823,7 +939,7 @@ export async function runKafkaJsSink(
   } catch (error) {
     hasPrimaryError = true;
     batchBuffer?.close(error);
-    await reportError(options.onError, error);
+    await notifyError(error);
     throw error;
   } finally {
     const cleanupErrors: unknown[] = [];
@@ -836,6 +952,11 @@ export async function runKafkaJsSink(
     }
     try {
       removeGroupJoinListener?.();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    try {
+      removeBatchProcessListener?.();
     } catch (error) {
       cleanupErrors.push(error);
     }

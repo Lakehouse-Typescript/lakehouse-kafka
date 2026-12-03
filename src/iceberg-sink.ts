@@ -5,6 +5,7 @@ import {
   checkTopicIdentity,
   deterministicCommitId,
   icebergCheckpointKey,
+  legacyIcebergCheckpointKey,
   mergeNextOffsets,
   offsetBigInt,
   readIcebergCheckpoint,
@@ -48,7 +49,30 @@ function persistedFromMetadata(
   metadata: Parameters<typeof readIcebergCheckpoint>[0],
   branch: string,
 ): PersistedCheckpoint | undefined {
-  return readIcebergCheckpoint(metadata, branch, icebergCheckpointKey(source));
+  const current = readIcebergCheckpoint(metadata, branch, icebergCheckpointKey(source));
+  const legacyKey = legacyIcebergCheckpointKey(source);
+  const legacy = legacyKey === undefined
+    ? undefined
+    : readIcebergCheckpoint(metadata, branch, legacyKey);
+  if (!current) {
+    return legacy;
+  }
+  if (!legacy || legacy.topicIdentity !== current.topicIdentity) {
+    return current;
+  }
+  const nextOffsets = { ...current.nextOffsets };
+  for (const [partition, offset] of Object.entries(legacy.nextOffsets)) {
+    if (BigInt(offset) > BigInt(nextOffsets[partition] ?? '0')) {
+      nextOffsets[partition] = offset;
+    }
+  }
+  return {
+    ...current,
+    nextOffsets,
+    writerEpoch: BigInt(legacy.writerEpoch) > BigInt(current.writerEpoch)
+      ? legacy.writerEpoch
+      : current.writerEpoch,
+  };
 }
 
 function covers(
@@ -136,7 +160,7 @@ export class IcebergSinkAdapter {
       throw new KafkaLakehouseError(
         'UNINITIALIZED_TABLE',
         'The Iceberg branch already has snapshots but no Kafka checkpoint; ' +
-          'set initialization to allow-existing to start a new source at offset 0',
+          'set initialization to allow-existing to start a new source at the configured initial Kafka position',
       );
     }
     const checkpoint = checkpointFromPersisted(this.name, persisted);
@@ -190,7 +214,7 @@ export class IcebergSinkAdapter {
               throw new KafkaLakehouseError(
                 'UNINITIALIZED_TABLE',
                 'The Iceberg branch already has snapshots but no Kafka checkpoint; ' +
-                  'set initialization to allow-existing to start a new source at offset 0',
+                  'set initialization to allow-existing to start a new source at the configured initial Kafka position',
               );
             }
             const previous = checkpointFromPersisted(this.name, persisted);

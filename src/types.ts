@@ -21,6 +21,8 @@ export interface KafkaSource {
   readonly topic: string;
   readonly groupId: string;
   readonly topicIdentity: TopicIdentity;
+  /** Stable checkpoint identity, independent of the Kafka consumer group ID. */
+  readonly sourceId?: string;
 }
 
 export interface ResolvedKafkaSource {
@@ -28,6 +30,7 @@ export interface ResolvedKafkaSource {
   readonly groupId: string;
   readonly topicIdentity: string;
   readonly sourceId: string;
+  readonly legacySourceId?: string;
 }
 
 export interface SinkCheckpoint {

@@ -67,6 +67,7 @@ export async function resolveSource(source: {
   readonly topic: string;
   readonly groupId: string;
   readonly topicIdentity: string | (() => string | Promise<string>);
+  readonly sourceId?: string;
 }): Promise<ResolvedKafkaSource> {
   if (!source.topic || !source.groupId) {
     throw new KafkaLakehouseError(
@@ -83,8 +84,19 @@ export async function resolveSource(source: {
       'A non-empty topicIdentity is required for topic recreation detection',
     );
   }
-  const sourceId = `${source.groupId}\u0000${source.topic}`;
-  return { topic: source.topic, groupId: source.groupId, topicIdentity, sourceId };
+  if (source.sourceId !== undefined &&
+    (typeof source.sourceId !== 'string' || source.sourceId.trim().length === 0)) {
+    throw new KafkaLakehouseError('INVALID_ARGUMENT', 'A non-empty sourceId is required');
+  }
+  const legacySourceId = `${source.groupId}\u0000${source.topic}`;
+  const sourceId = source.sourceId ?? source.topic;
+  return {
+    topic: source.topic,
+    groupId: source.groupId,
+    topicIdentity,
+    sourceId,
+    ...(sourceId !== legacySourceId && { legacySourceId }),
+  };
 }
 
 export function encodeSegment(value: string): string {
@@ -95,8 +107,20 @@ export function icebergCheckpointKey(source: ResolvedKafkaSource): string {
   return `${SNAPSHOT_CHECKPOINT_PREFIX}${encodeSegment(source.sourceId)}`;
 }
 
+export function legacyIcebergCheckpointKey(source: ResolvedKafkaSource): string | undefined {
+  return source.legacySourceId === undefined
+    ? undefined
+    : `${SNAPSHOT_CHECKPOINT_PREFIX}${encodeSegment(source.legacySourceId)}`;
+}
+
 export function deltaSourcePrefix(source: ResolvedKafkaSource): string {
   return `${DELTA_APP_ID_PREFIX}${encodeSegment(source.sourceId)}|`;
+}
+
+export function legacyDeltaSourcePrefix(source: ResolvedKafkaSource): string | undefined {
+  return source.legacySourceId === undefined
+    ? undefined
+    : `${DELTA_APP_ID_PREFIX}${encodeSegment(source.legacySourceId)}|`;
 }
 
 export function deltaIdentityPrefix(source: ResolvedKafkaSource): string {
