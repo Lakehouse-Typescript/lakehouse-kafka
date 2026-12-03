@@ -1,0 +1,56 @@
+{
+  "name": "lakehouse-kafka-ts",
+  "version": "0.1.0",
+  "description": "Crash-safe Kafka sinks for Iceberg and Delta Lake in TypeScript.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:kafka": "tsc -p tsconfig.kafka.json",
+    "lint": "eslint .",
+    "test": "npm run typecheck:kafka && npm run build && node --test test/*.test.mjs",
+    "test:integration:catalog": "npm run build && node --test test/scenarios/*.test.mjs",
+    "test:integration:kafka": "npm run build && node --test test/integration/kafka.test.mjs"
+  },
+  "peerDependencies": {
+    "delta-lake-ts": ">=0.1.0 <0.2.0",
+    "iceberg-typescript": ">=0.1.1 <0.2.0",
+    "kafkajs": ">=2.2.4 <3"
+  },
+  "peerDependenciesMeta": {
+    "delta-lake-ts": {
+      "optional": true
+    },
+    "iceberg-typescript": {
+      "optional": true
+    },
+    "kafkajs": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.0",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "kafkajs": "^2.2.4",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}
