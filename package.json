@@ -23,6 +23,7 @@
   "files": [
     "dist/",
     "README.md",
+    "docs/",
     "CHANGELOG.md",
     "LICENSE"
   ],
