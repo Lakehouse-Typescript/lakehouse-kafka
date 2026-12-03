@@ -1,7 +1,6 @@
-import { KafkaLakehouseError, errorCode } from './errors.js';
+import { KafkaLakehouseError } from './errors.js';
 import { deduplicateRecordsWithRows } from './batch.js';
 import {
-  checkTopicIdentity,
   deltaAppId,
   deltaSourcePrefix,
   legacyDeltaSourcePrefix,
@@ -19,6 +18,8 @@ import type {
   SinkCheckpoint,
   SourceCheckpointOptions,
 } from './types.js';
+import { isCommitConflict, normalizeWriterEpoch, TopicIdentityResetGuard } from './sink-utils.js';
+import { SKIPPED_ROW } from './skipped-row.js';
 
 export interface DeltaSinkOptions extends SourceCheckpointOptions {
   readonly conflictRetries?: number;
@@ -28,7 +29,7 @@ export interface DeltaSinkOptions extends SourceCheckpointOptions {
 
 interface Candidate<Row extends Record<string, unknown>> {
   readonly record: KafkaRecord;
-  readonly row: Row;
+  readonly row: Row | typeof SKIPPED_ROW;
 }
 
 interface VersionState {
@@ -87,30 +88,13 @@ function versionState<Row extends Record<string, unknown>>(
   };
 }
 
-function normalizedEpoch(value: number | bigint): bigint {
-  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
-    throw new KafkaLakehouseError('INVALID_ARGUMENT', 'writerEpoch must be a safe integer or bigint');
-  }
-  const epoch = BigInt(value);
-  if (epoch < 0n) {
-    throw new KafkaLakehouseError('INVALID_ARGUMENT', 'writerEpoch must be non-negative');
-  }
-  return epoch;
-}
-
-function isConflict(error: unknown): boolean {
-  return errorCode(error) === 'COMMIT_CONFLICT' ||
-    (typeof error === 'object' && error !== null &&
-      'code' in error && error.code === 'DELTA_COMMIT_CONFLICT');
-}
-
 /** Writes Delta transaction markers per partition for replay-safe recovery. */
 export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<string, unknown>> {
   readonly name: string;
 
   private table: DeltaTableLike<Row>;
   private readonly conflictRetries: number;
-  private readonly approvedResets = new Set<string>();
+  private readonly identityGuard = new TopicIdentityResetGuard();
   private operationQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -164,7 +148,11 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       writerEpoch: state.writerEpoch,
       initialized: state.initialized,
     };
-    const reset = await this.checkIdentity(checkpoint, resolved.topicIdentity);
+    const reset = await this.identityGuard.check(
+      checkpoint,
+      resolved.topicIdentity,
+      this.options.acceptTopicReset,
+    );
     if (!reset) {
       return checkpoint;
     }
@@ -191,7 +179,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         `Record topic ${mismatchedTopic.topic} does not match source topic ${resolved.topic}`,
       );
     }
-    const epoch = normalizedEpoch(writerEpoch);
+    const epoch = normalizeWriterEpoch(writerEpoch);
     return this.withOperationLock(async () => {
       const batch = deduplicateRecordsWithRows<Row>(records, inputRows);
       const candidates: Candidate<Row>[] = batch.records.map((record, index) => ({
@@ -261,7 +249,11 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         writerEpoch: state.writerEpoch,
         initialized: state.initialized,
       };
-      const reset = await this.checkIdentity(checkpoint, source.topicIdentity);
+      const reset = await this.identityGuard.check(
+        checkpoint,
+        source.topicIdentity,
+        this.options.acceptTopicReset,
+      );
       if (state.writerEpoch > writerEpoch) {
         throw new KafkaLakehouseError(
           'WRITER_FENCED',
@@ -277,10 +269,12 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         return 0;
       }
       const acceptedOffsets = new Set(accepted.map((record) => `${record.partition}/${offsetBigInt(record.offset)}`));
-      const acceptedRows = candidates
-        .filter(({ record }) => acceptedOffsets.has(`${record.partition}/${offsetBigInt(record.offset)}`))
-        .map(({ row }) => row);
-      const nextOffset = accepted.reduce((maximum, record) => {
+      const acceptedCandidates = candidates.filter(({ record }) =>
+        acceptedOffsets.has(`${record.partition}/${offsetBigInt(record.offset)}`));
+      const acceptedRows = acceptedCandidates
+        .filter(({ row }) => row !== SKIPPED_ROW)
+        .map(({ row }) => row as Row);
+      const nextOffset = acceptedCandidates.reduce((maximum, { record }) => {
         const next = offsetBigInt(record.offset) + 1n;
         return next > maximum ? next : maximum;
       }, previousOffset);
@@ -293,7 +287,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         this.table = updated;
         return acceptedRows.length;
       } catch (error) {
-        if (isConflict(error) && attempt < this.conflictRetries) {
+        if (isCommitConflict(error) && attempt < this.conflictRetries) {
           lastConflict = error;
           continue;
         }
@@ -325,27 +319,6 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     }
   }
 
-  private async checkIdentity(
-    checkpoint: SinkCheckpoint,
-    currentIdentity: string,
-  ): Promise<boolean> {
-    const previousIdentity = checkpoint.topicIdentity;
-    const key = previousIdentity === undefined
-      ? undefined
-      : `${previousIdentity}\u0000${currentIdentity}`;
-    if (key && this.approvedResets.has(key)) {
-      return true;
-    }
-    const reset = await checkTopicIdentity(
-      checkpoint,
-      currentIdentity,
-      this.options.acceptTopicReset,
-    );
-    if (reset && key) {
-      this.approvedResets.add(key);
-    }
-    return reset;
-  }
 }
 
 export type DeltaSink = DeltaSinkAdapter;

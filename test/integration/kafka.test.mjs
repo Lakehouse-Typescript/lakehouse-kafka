@@ -1,22 +1,131 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { kafkaJsOffsetBounds } from '../../dist/index.js';
+import {
+  KafkaLakehouseSink,
+  kafkaJsOffsetBounds,
+  runKafkaJsSink,
+} from '../../dist/index.js';
 
 const brokers = process.env.KAFKA_BROKERS?.split(',').map((value) => value.trim()).filter(Boolean);
-const topic = process.env.KAFKA_TOPIC;
 
-test('read Kafka topic partition bounds through KafkaJS Admin', {
-  skip: !brokers?.length || !topic,
-}, async (t) => {
+async function waitForGroupOffsets(admin, groupId, topic, targets) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const topics = await admin.fetchOffsets({ groupId, topics: [topic] });
+    const partitions = topics.find((entry) => entry.topic === topic)?.partitions ?? [];
+    if (partitions.length === targets.size && partitions.every(({ partition, offset }) =>
+      targets.has(partition) && offset !== '-1' && BigInt(offset) >= targets.get(partition))) {
+      return partitions;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`Kafka group ${groupId} did not commit all offsets for ${topic}`);
+}
+
+test('KafkaJS runner writes records and commits matching lakehouse and group offsets', {
+  skip: !brokers?.length,
+}, async () => {
   const { Kafka } = await import('kafkajs');
   const kafka = new Kafka({
-    clientId: 'lakehouse-kafka-ts-broker-check',
+    clientId: `lakehouse-kafka-${randomUUID()}`,
     brokers,
   });
   const admin = kafka.admin();
+  const producer = kafka.producer();
+  const topic = `lakehouse_kafka_ts_${randomUUID().replaceAll('-', '')}`;
+  const groupId = `lakehouse-kafka-${randomUUID()}`;
+  const partitionCount = 2;
+  const targetOffsets = new Map([[0, 3n], [1, 3n]]);
+  const source = {
+    topic,
+    groupId,
+    topicIdentity: `integration-${randomUUID()}`,
+  };
+  const offsets = new Map();
+  const storedRows = [];
+  let consumer;
+  let controller;
+  let run;
+  let topicCreated = false;
+
   await admin.connect();
-  t.after(() => admin.disconnect());
-  const bounds = await kafkaJsOffsetBounds(admin)(topic);
-  assert.ok(bounds.length > 0, `Kafka topic ${topic} has partitions`);
-  assert.ok(bounds.every(({ low, high }) => low >= 0n && high >= low));
+  await producer.connect();
+  try {
+    topicCreated = await admin.createTopics({
+      waitForLeaders: true,
+      topics: [{ topic, numPartitions: partitionCount, replicationFactor: 1 }],
+    });
+    assert.equal(topicCreated, true);
+
+    await producer.send({
+      topic,
+      messages: Array.from({ length: 6 }, (_, index) => ({
+        partition: index % partitionCount,
+        key: `key-${index}`,
+        value: JSON.stringify({ index }),
+      })),
+    });
+
+    const adapter = {
+      name: 'integration-memory',
+      async checkpoint() {
+        return {
+          sink: this.name,
+          topicIdentity: source.topicIdentity,
+          nextOffsets: new Map(offsets),
+          writerEpoch: 1n,
+          initialized: true,
+        };
+      },
+      async writeBatch(records, rows) {
+        for (let index = 0; index < records.length; index += 1) {
+          const record = records[index];
+          const next = BigInt(record.offset) + 1n;
+          if (next > (offsets.get(record.partition) ?? 0n)) {
+            offsets.set(record.partition, next);
+            storedRows.push(rows[index]);
+          }
+        }
+        return {
+          checkpoint: await this.checkpoint(),
+          insertedRows: records.length,
+          commitId: `integration-${storedRows.length}`,
+        };
+      },
+    };
+    const sink = new KafkaLakehouseSink(source, [{
+      adapter,
+      mapRecord: (record) => ({
+        partition: record.partition,
+        offset: BigInt(record.offset),
+        value: Buffer.from(record.value).toString('utf8'),
+      }),
+    }], { writerEpoch: 1n });
+
+    consumer = kafka.consumer({ groupId, readUncommitted: false });
+    controller = new AbortController();
+    run = runKafkaJsSink(consumer, sink, {
+      signal: controller.signal,
+      maxBatchWaitMs: 0,
+      fetchOffsetBounds: kafkaJsOffsetBounds(admin),
+    });
+
+    const committed = await waitForGroupOffsets(admin, groupId, topic, targetOffsets);
+    assert.deepEqual(new Map(committed.map(({ partition, offset }) => [partition, BigInt(offset)])),
+      targetOffsets);
+    assert.deepEqual(offsets, targetOffsets);
+    assert.equal(storedRows.length, 6);
+    assert.deepEqual([...new Set(storedRows.map(({ offset }) => offset.toString()))],
+      ['0', '1', '2']);
+
+    controller.abort();
+    await run;
+  } finally {
+    controller?.abort();
+    if (run) await run.catch(() => {});
+    if (topicCreated) await admin.deleteTopics({ topics: [topic] });
+    await producer.disconnect();
+    await admin.disconnect();
+  }
 });

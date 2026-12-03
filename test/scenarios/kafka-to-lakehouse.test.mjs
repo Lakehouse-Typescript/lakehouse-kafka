@@ -38,6 +38,10 @@ const deltaSchema = {
   ],
 };
 
+function runFastKafkaJsSink(consumer, sink, options = {}) {
+  return runKafkaJsSink(consumer, sink, { maxBatchWaitMs: 0, ...options });
+}
+
 function amount(cents) {
   const value = BigInt(cents);
   return `${value / 100n}.${String(value % 100n).padStart(2, '0')}`;
@@ -136,7 +140,7 @@ test('Kafka -> Iceberg and Delta crash recovery acceptance flow', async (t) => {
   };
   const consume = async (sink, records = topic.records, options = {}) => {
     const consumer = new FakeKafkaJsConsumer(topic, records, groupOffsets, options);
-    await runKafkaJsSink(consumer, sink, options.runner ?? {});
+    await runFastKafkaJsSink(consumer, sink, options.runner ?? {});
     groupOffsets = consumer.groupOffsets;
     return consumer;
   };
@@ -173,7 +177,7 @@ test('Kafka -> Iceberg and Delta crash recovery acceptance flow', async (t) => {
       icebergOptions: { catalog: await lake.connect({ fetch: failingFetch }) },
     });
     const brokenConsumer = new FakeKafkaJsConsumer(topic, topic.records, groupOffsets);
-    await assert.rejects(runKafkaJsSink(brokenConsumer, broken),
+    await assert.rejects(runFastKafkaJsSink(brokenConsumer, broken),
       (error) => error instanceof SinkFanoutError);
     assert.deepEqual(brokenConsumer.groupOffsets.map(String), before);
     assert.equal(broken.statuses.get('delta').confirmed, true);
@@ -195,7 +199,7 @@ test('Kafka -> Iceberg and Delta crash recovery acceptance flow', async (t) => {
     const sink = await coordinator({ epoch: 3 });
     const oldGroupOffsets = [...groupOffsets];
     const failedConsumer = new FakeKafkaJsConsumer(topic, topic.records, groupOffsets, { failCommit: true });
-    await assert.rejects(runKafkaJsSink(failedConsumer, sink), /group offset commit failure/u);
+    await assert.rejects(runFastKafkaJsSink(failedConsumer, sink), /group offset commit failure/u);
     assert.deepEqual(failedConsumer.groupOffsets, oldGroupOffsets);
     assert.equal(await icebergCount(lake), 23n);
     assert.equal((await deltaRows(deltaTable)).length, 23);
@@ -212,8 +216,13 @@ test('Kafka -> Iceberg and Delta crash recovery acceptance flow', async (t) => {
       "CALL system.rewrite_data_files(table => 'stream.orders_events', rewrite_all => TRUE)",
       sql,
     );
-    topic.produce(4);
+    await lake.execute(
+      "CALL system.expire_snapshots(table => 'stream.orders_events', retain_last => 1)",
+      sql,
+    );
     const sink = await coordinator({ epoch: 4 });
+    assert.equal((await sink.checkpoints()).get('iceberg').nextOffsets.get(0), 13n);
+    topic.produce(4);
     const consumer = await consume(sink, topic.records);
     assert.equal(consumer.seekCalls.length, 2);
     assert.deepEqual(await icebergCounts(lake), { count: 30n, distinct: 30n });
@@ -245,7 +254,7 @@ test('Kafka -> Iceberg and Delta crash recovery acceptance flow', async (t) => {
     const checkpoint = (await sink.checkpoints()).get('iceberg');
     const lowerEnd = (checkpoint.nextOffsets.get(0) ?? 0n) - 1n;
     const regressed = new FakeKafkaJsConsumer(topic, topic.records, groupOffsets);
-    await assert.rejects(runKafkaJsSink(regressed, sink, {
+    await assert.rejects(runFastKafkaJsSink(regressed, sink, {
       fetchOffsetBounds: async () => [
         { partition: 0, low: 0n, high: lowerEnd },
         { partition: 1, low: 0n, high: checkpoint.nextOffsets.get(1) },
@@ -258,7 +267,7 @@ test('Kafka -> Iceberg and Delta crash recovery acceptance flow', async (t) => {
     const rejected = await coordinator({ epoch: 5 });
     const resetOffsets = [0n, 0n];
     const refusedConsumer = new FakeKafkaJsConsumer(topic, topic.records, resetOffsets);
-    await assert.rejects(runKafkaJsSink(refusedConsumer, rejected),
+    await assert.rejects(runFastKafkaJsSink(refusedConsumer, rejected),
       (error) => error.code === 'TOPIC_RECREATED');
     assert.deepEqual(refusedConsumer.groupOffsets, resetOffsets);
 
@@ -279,7 +288,7 @@ test('Kafka -> Iceberg and Delta crash recovery acceptance flow', async (t) => {
       },
     });
     const acceptedConsumer = new FakeKafkaJsConsumer(topic, topic.records, resetOffsets);
-    await runKafkaJsSink(acceptedConsumer, accepted);
+    await runFastKafkaJsSink(acceptedConsumer, accepted);
     assert.equal(approvals.length, 2);
     assert.equal(await icebergCount(lake), 40n);
     assert.equal((await deltaRows(deltaTable)).length, 40);

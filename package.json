@@ -1,7 +1,20 @@
 {
-  "name": "lakehouse-kafka-ts",
+  "name": "lakehouse-kafka",
   "version": "0.1.0",
-  "description": "Crash-safe Kafka sinks for Iceberg and Delta Lake in TypeScript.",
+  "description": "Crash-safe KafkaJS sinks for writing records to Iceberg, Delta Lake, or both.",
+  "keywords": [
+    "kafka",
+    "apache-kafka",
+    "kafkajs",
+    "iceberg",
+    "delta-lake",
+    "lakehouse",
+    "streaming",
+    "data-ingestion",
+    "data-pipeline",
+    "typescript",
+    "javascript"
+  ],
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
@@ -30,12 +43,12 @@
     "test:integration:kafka": "npm run build && node --test test/integration/kafka.test.mjs"
   },
   "peerDependencies": {
-    "delta-lake-ts": ">=0.1.0 <0.2.0",
+    "delta-lake": ">=0.1.0 <0.2.0",
     "iceberg-typescript": ">=0.1.1 <0.2.0",
     "kafkajs": ">=2.2.4 <3"
   },
   "peerDependenciesMeta": {
-    "delta-lake-ts": {
+    "delta-lake": {
       "optional": true
     },
     "iceberg-typescript": {

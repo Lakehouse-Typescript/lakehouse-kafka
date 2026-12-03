@@ -96,6 +96,7 @@ export interface IcebergMetadataLike {
   readonly 'current-snapshot-id'?: bigint | number | string | null;
   readonly snapshots?: readonly IcebergSnapshotLike[];
   readonly refs?: Readonly<Record<string, { readonly 'snapshot-id': bigint | number | string }>>;
+  readonly properties?: Readonly<Record<string, string>>;
 }
 
 export interface IcebergAppendOptions {
@@ -105,6 +106,7 @@ export interface IcebergAppendOptions {
 
 export interface IcebergTransactionLike {
   readonly table: { readonly metadata: IcebergMetadataLike };
+  updateProperties(updates: Record<string, string>, removals?: readonly string[]): void;
   append(rows: readonly Record<string, unknown>[], options?: IcebergAppendOptions): Promise<void>;
 }
 

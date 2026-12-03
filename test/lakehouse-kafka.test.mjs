@@ -12,10 +12,13 @@ import {
   deltaAppId,
   deltaSourcePrefix,
   parseDeltaAppId,
+  icebergTableCheckpointKey,
+  legacyIcebergCheckpointKey,
   readIcebergCheckpoint,
   resolveSource,
 } from '../dist/checkpoint.js';
 import { deduplicateRecordsWithRows } from '../dist/batch.js';
+import { SKIPPED_ROW } from '../dist/skipped-row.js';
 import { DeterministicTopic, FakeKafkaJsConsumer } from './support/fake-kafka.mjs';
 
 const sourceInput = {
@@ -23,6 +26,10 @@ const sourceInput = {
   groupId: 'orders-sink-v1',
   topicIdentity: 'topic-incarnation-1',
 };
+
+function runFastKafkaJsSink(consumer, sink, options = {}) {
+  return runKafkaJsSink(consumer, sink, { maxBatchWaitMs: 0, ...options });
+}
 
 function record(partition, offset, value = `value-${partition}-${offset}`) {
   return {
@@ -102,7 +109,7 @@ class MemorySink {
     if (this.epoch > epoch) {
       throw new KafkaLakehouseError('WRITER_FENCED', `${this.name} writer fenced`);
     }
-    this.rows.push(...rows);
+    this.rows.push(...rows.filter((row) => row !== SKIPPED_ROW));
     for (const value of records) {
       const next = BigInt(value.offset) + 1n;
       if (next > (this.offsets.get(value.partition) ?? 0n)) {
@@ -113,7 +120,7 @@ class MemorySink {
     this.initialized = true;
     return {
       checkpoint: await this.checkpoint(),
-      insertedRows: rows.length,
+      insertedRows: rows.filter((row) => row !== SKIPPED_ROW).length,
       commitId: `${this.name}-${this.rows.length}`,
     };
   }
@@ -164,6 +171,180 @@ test('checkpoint parsing follows ancestry and fails closed on corruption or expi
     assert.throws(() => readIcebergCheckpoint(expired, 'main', key),
       (error) => error.code === 'CHECKPOINT_EXPIRED');
   });
+});
+
+test('Iceberg sink resumes when retention keeps the last two checkpoints',
+  async () => {
+    const identifier = { namespace: ['stream'], name: 'orders' };
+    const source = await resolveSource(sourceInput);
+    let metadata = { 'current-snapshot-id': -1n, snapshots: [], properties: {} };
+    let nextSnapshotId = 1n;
+    const catalog = {
+      async loadTableMetadata() {
+        return { metadata };
+      },
+      async transaction(_identifier, work) {
+        const table = { metadata };
+        await work({
+          table,
+          updateProperties(updates) {
+            metadata = {
+              ...metadata,
+              properties: { ...metadata.properties, ...updates },
+            };
+          },
+          async append(_rows, options) {
+            const id = nextSnapshotId++;
+            const parent = table.metadata['current-snapshot-id'];
+            metadata = {
+              ...table.metadata,
+              'current-snapshot-id': id,
+              snapshots: [
+                ...table.metadata.snapshots,
+                {
+                  'snapshot-id': id,
+                  ...(parent !== -1n && { 'parent-snapshot-id': parent }),
+                  summary: { ...options.snapshotSummary },
+                },
+              ],
+            };
+          },
+        });
+      },
+    };
+    const sink = new IcebergSinkAdapter(catalog, identifier, sourceInput);
+
+    await sink.writeBatch([record(0, 0)], [{ id: 0 }]);
+    metadata.snapshots[0].summary[legacyIcebergCheckpointKey(source)] =
+      JSON.stringify({
+        topicIdentity: source.topicIdentity,
+        nextOffsets: { 0: '1' },
+        writerEpoch: '0',
+        commitId: 'legacy-checkpoint',
+      });
+    for (let offset = 1; offset < 5; offset += 1) {
+      await sink.writeBatch([record(0, offset)], [{ id: offset }]);
+    }
+
+    metadata = {
+      ...metadata,
+      snapshots: metadata.snapshots.slice(-2),
+    };
+    const result = await sink.writeBatch([record(0, 5)], [{ id: 5 }]);
+
+    assert.equal(result.insertedRows, 1);
+    assert.equal(result.checkpoint.nextOffsets.get(0), 6n);
+    assert.equal(metadata.snapshots.length, 3);
+  });
+
+test('Iceberg metadata checkpoints survive snapshot expiry and allow explicit initialization', async () => {
+  const identifier = { namespace: ['stream'], name: 'orders' };
+  const source = await resolveSource(sourceInput);
+  const propertyKey = icebergTableCheckpointKey(source, 'main');
+  let metadata = {
+    'current-snapshot-id': 12n,
+    snapshots: [{
+      'snapshot-id': 12n,
+      'parent-snapshot-id': 11n,
+      summary: { operation: 'rewrite' },
+    }],
+    properties: {},
+  };
+  let nextSnapshotId = 13n;
+  const catalog = {
+    async loadTableMetadata() {
+      return { metadata };
+    },
+    async transaction(_identifier, work) {
+      let staged = structuredClone(metadata);
+      const transaction = {
+        get table() {
+          return { metadata: staged };
+        },
+        updateProperties(updates) {
+          staged = {
+            ...staged,
+            properties: { ...staged.properties, ...updates },
+          };
+        },
+        async append(_rows, options) {
+          const id = nextSnapshotId++;
+          const parent = staged['current-snapshot-id'];
+          staged = {
+            ...staged,
+            'current-snapshot-id': id,
+            snapshots: [...staged.snapshots, {
+              'snapshot-id': id,
+              'parent-snapshot-id': parent,
+              summary: { ...options.snapshotSummary },
+            }],
+          };
+        },
+      };
+      await work(transaction);
+      metadata = staged;
+    },
+  };
+  const sink = new IcebergSinkAdapter(catalog, identifier, sourceInput, {
+    initialization: 'allow-existing',
+  });
+
+  const initialized = await sink.checkpoint();
+  assert.equal(initialized.initialized, false);
+  assert.equal(initialized.nextOffsets.size, 0);
+
+  const committed = await sink.writeBatch([record(0, 50)], [{ id: 50 }], 4n);
+  assert.equal(committed.checkpoint.nextOffsets.get(0), 51n);
+  assert.ok(metadata.properties[propertyKey]);
+
+  metadata = {
+    ...metadata,
+    'current-snapshot-id': 14n,
+    snapshots: [{
+      'snapshot-id': 14n,
+      'parent-snapshot-id': 13n,
+      summary: { operation: 'rewrite' },
+    }],
+  };
+  const recovered = await sink.checkpoint();
+  assert.equal(recovered.nextOffsets.get(0), 51n);
+  assert.equal(recovered.writerEpoch, 4n);
+});
+
+test('Iceberg resolves an expired fast-forwarded branch from its matching table checkpoint', async () => {
+  const identifier = { namespace: ['stream'], name: 'orders' };
+  const source = await resolveSource(sourceInput);
+  const mainProperty = icebergTableCheckpointKey(source, 'main');
+  const branchProperty = icebergTableCheckpointKey(source, 'ingest');
+  const checkpoint = (nextOffset) => JSON.stringify({
+    topicIdentity: source.topicIdentity,
+    nextOffsets: { 0: String(nextOffset) },
+    writerEpoch: '7',
+    commitId: `commit-${nextOffset}`,
+  });
+  const metadata = {
+    'current-snapshot-id': 12n,
+    refs: {
+      main: { 'snapshot-id': 12n },
+      ingest: { 'snapshot-id': 12n },
+    },
+    snapshots: [{
+      'snapshot-id': 12n,
+      'parent-snapshot-id': 11n,
+      summary: { operation: 'rewrite' },
+    }],
+    properties: {
+      [mainProperty]: checkpoint(40),
+      [branchProperty]: checkpoint(44),
+    },
+  };
+  const sink = new IcebergSinkAdapter({
+    async loadTableMetadata() {
+      return { metadata };
+    },
+  }, identifier, sourceInput);
+
+  assert.equal((await sink.checkpoint()).nextOffsets.get(0), 44n);
 });
 
 test('exact duplicate offsets are collapsed and conflicting payloads fail', () => {
@@ -393,7 +574,7 @@ test('KafkaJS runner seeks to the lower durable checkpoint and commits after bot
     events.push('kafka');
     return baseCommit(offsets);
   };
-  await runKafkaJsSink(consumer, coordinator);
+  await runFastKafkaJsSink(consumer, coordinator);
   assert.equal(consumer.seekCalls.length, 1);
   assert.equal(consumer.seekCalls[0].offset, '0');
   assert.equal(consumer.groupOffsets[0], 3n);
@@ -413,7 +594,7 @@ test('KafkaJS consumer cleanup runs after startup failure', async () => {
   consumer.run = async () => {
     throw new Error('deterministic consumer startup failure');
   };
-  await assert.rejects(runKafkaJsSink(consumer, coordinator), /consumer startup failure/u);
+  await assert.rejects(runFastKafkaJsSink(consumer, coordinator), /consumer startup failure/u);
   assert.equal(consumer.disconnectCalls, 1);
   assert.equal(consumer.listeners.get('group_join').length, 0);
 });
@@ -430,13 +611,13 @@ test('KafkaJS consumer requires a shutdown signal and stops on abort', async () 
   let stopCalls = 0;
   consumer.stop = async () => { stopCalls += 1; };
   await assert.rejects(
-    runKafkaJsSink(consumer, coordinator),
+    runFastKafkaJsSink(consumer, coordinator),
     (error) => error.code === 'INVALID_ARGUMENT',
   );
   assert.equal(consumer.connectCalls, 0);
 
   const controller = new AbortController();
-  const run = runKafkaJsSink(consumer, coordinator, { signal: controller.signal });
+  const run = runFastKafkaJsSink(consumer, coordinator, { signal: controller.signal });
   setImmediate(() => controller.abort());
   await run;
   assert.equal(stopCalls, 1);
@@ -457,7 +638,7 @@ test('KafkaJS fatal crashes exit while retriable crashes wait for shutdown', asy
   fatalConsumer.stop = async () => { fatalStopCalls += 1; };
   const fatalController = new AbortController();
   const fatalError = new Error('non-retriable sink error');
-  const fatalRun = runKafkaJsSink(fatalConsumer, coordinator, {
+  const fatalRun = runFastKafkaJsSink(fatalConsumer, coordinator, {
     signal: fatalController.signal,
   });
   setImmediate(() => {
@@ -475,7 +656,7 @@ test('KafkaJS fatal crashes exit while retriable crashes wait for shutdown', asy
   let retryStopCalls = 0;
   retryConsumer.stop = async () => { retryStopCalls += 1; };
   const retryController = new AbortController();
-  const retryRun = runKafkaJsSink(retryConsumer, coordinator, {
+  const retryRun = runFastKafkaJsSink(retryConsumer, coordinator, {
     signal: retryController.signal,
   });
   setImmediate(async () => {
@@ -507,7 +688,7 @@ test('KafkaJS runner preserves primary errors and attempts every cleanup step', 
     throw new Error('disconnect cleanup failure');
   };
   await assert.rejects(
-    runKafkaJsSink(consumer, coordinator),
+    runFastKafkaJsSink(consumer, coordinator),
     (error) => error === connectFailure,
   );
   assert.equal(consumer.disconnectCalls, 1);
@@ -518,7 +699,7 @@ test('KafkaJS runner preserves primary errors and attempts every cleanup step', 
   let disconnectCalls = 0;
   stopConsumer.disconnect = async () => { disconnectCalls += 1; };
   const controller = new AbortController();
-  const run = runKafkaJsSink(stopConsumer, coordinator, { signal: controller.signal });
+  const run = runFastKafkaJsSink(stopConsumer, coordinator, { signal: controller.signal });
   setImmediate(() => controller.abort());
   await assert.rejects(run, (error) => error === stopFailure);
   assert.equal(disconnectCalls, 1);
@@ -538,7 +719,7 @@ test('KafkaJS runner leaves the group offset untouched when seek does not apply'
   ], 1n);
   const consumer = new FakeKafkaJsConsumer(topic, topic.records, [2], { ignoreSeek: true });
   let errorCalls = 0;
-  await assert.rejects(runKafkaJsSink(consumer, coordinator, {
+  await assert.rejects(runFastKafkaJsSink(consumer, coordinator, {
     onError: () => { errorCalls += 1; },
   }),
     (error) => error.code === 'BROKER_OFFSET_AHEAD');
@@ -563,7 +744,7 @@ test('KafkaJS runner does not commit group offsets when a lakehouse sink fails',
   const consumer = new FakeKafkaJsConsumer(topic, topic.records);
   let errorCalls = 0;
   let reportedError;
-  await assert.rejects(runKafkaJsSink(consumer, coordinator, {
+  await assert.rejects(runFastKafkaJsSink(consumer, coordinator, {
     onError: (error) => {
       errorCalls += 1;
       reportedError = error;
@@ -576,6 +757,78 @@ test('KafkaJS runner does not commit group offsets when a lakehouse sink fails',
   assert.equal(consumer.listeners.get('group_join').length, 0);
   assert.equal(errorCalls, 1);
   assert.ok(reportedError instanceof SinkFanoutError);
+});
+
+test('KafkaJS runner skips a failed batch only after its dead-letter callback acknowledges it', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  const produced = topic.produce(2);
+  const iceberg = new MemorySink('iceberg', events);
+  const deadLettered = [];
+  let seenFailures;
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => {
+      if (BigInt(entry.offset) === 1n) throw new Error('row does not match table schema');
+      return { offset: entry.offset };
+    },
+  }], {
+    writerEpoch: 1n,
+    onPoisonBatch: ({ records, failures }) => {
+      deadLettered.push(...records);
+      seenFailures = failures;
+      return 'skip';
+    },
+  });
+  const consumer = new FakeKafkaJsConsumer(topic, produced);
+
+  await runFastKafkaJsSink(consumer, coordinator);
+
+  assert.deepEqual(deadLettered.map(({ offset }) => String(offset)), ['0', '1']);
+  assert.equal(seenFailures.length, 1);
+  assert.equal(String(seenFailures[0].record.offset), '1');
+  assert.deepEqual(iceberg.rows, []);
+  assert.equal(iceberg.offsets.get(0), 2n);
+  assert.equal(consumer.groupOffsets[0], 2n);
+});
+
+test('KafkaJS runner can dead-letter a sink write failure before advancing group offsets', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  const produced = topic.produce(2);
+  const iceberg = new MemorySink('iceberg', events);
+  const delta = new MemorySink('delta', events);
+  const writeDeltaBatch = delta.writeBatch.bind(delta);
+  let failOnce = true;
+  delta.writeBatch = async (...args) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('row does not match the Delta schema');
+    }
+    return writeDeltaBatch(...args);
+  };
+  const deadLettered = [];
+  const coordinator = new KafkaLakehouseSink(sourceInput, [
+    { adapter: iceberg, mapRecord: (entry) => ({ iceberg: entry.offset }) },
+    { adapter: delta, mapRecord: (entry) => ({ delta: entry.offset }) },
+  ], {
+    writerEpoch: 1n,
+    onPoisonBatch: ({ records, failures }) => {
+      assert.equal(failures[0].sink, 'delta');
+      deadLettered.push(...records);
+      return 'skip';
+    },
+  });
+  const consumer = new FakeKafkaJsConsumer(topic, produced);
+
+  await runFastKafkaJsSink(consumer, coordinator);
+
+  assert.equal(deadLettered.length, 2);
+  assert.equal(iceberg.rows.length, 2);
+  assert.deepEqual(delta.rows, []);
+  assert.equal(iceberg.offsets.get(0), 2n);
+  assert.equal(delta.offsets.get(0), 2n);
+  assert.equal(consumer.groupOffsets[0], 2n);
 });
 
 test('KafkaJS runner accepts sparse offsets after a committed sink checkpoint', async () => {
@@ -594,7 +847,7 @@ test('KafkaJS runner accepts sparse offsets after a committed sink checkpoint', 
   }], 1n);
   const consumer = new FakeKafkaJsConsumer(topic, topic.records, [0]);
 
-  await runKafkaJsSink(consumer, coordinator, {
+  await runFastKafkaJsSink(consumer, coordinator, {
     fetchOffsetBounds: async () => [{ partition: 0, low: 0n, high: 9n }],
   });
 
@@ -637,7 +890,7 @@ test('KafkaJS runner ignores a cached high watermark after the broker advances',
     }
   };
 
-  await runKafkaJsSink(consumer, coordinator, {
+  await runFastKafkaJsSink(consumer, coordinator, {
     maxBatchWaitMs: 0,
     fetchOffsetBounds: async () => {
       boundsReads += 1;
@@ -694,7 +947,7 @@ test('KafkaJS runner accepts a filtered transaction marker after assignment', as
     });
   };
 
-  await runKafkaJsSink(consumer, coordinator, { maxBatchWaitMs: 0 });
+  await runFastKafkaJsSink(consumer, coordinator, { maxBatchWaitMs: 0 });
 
   assert.equal(consumer.seekCalls.length, 1);
   assert.equal(consumer.seekCalls[0].offset, '5');
@@ -716,13 +969,205 @@ test('KafkaJS runner starts at the retained low watermark for a new source', asy
   }], 1n);
   const consumer = new FakeKafkaJsConsumer(topic, topic.records, [0]);
 
-  await runKafkaJsSink(consumer, coordinator, {
+  await runFastKafkaJsSink(consumer, coordinator, {
     fetchOffsetBounds: async () => [{ partition: 0, low: 100n, high: 101n }],
   });
 
   assert.equal(consumer.seekCalls[0].offset, '100');
   assert.equal(iceberg.offsets.get(0), 101n);
   assert.equal(consumer.groupOffsets[0], 101n);
+});
+
+test('KafkaJS runner requires bounds to start a new partition at latest', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  topic.produce(2);
+  const iceberg = new MemorySink('iceberg', events);
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => ({ offset: entry.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, topic.records);
+
+  await assert.rejects(
+    runFastKafkaJsSink(consumer, coordinator, { initialOffset: 'latest' }),
+    (error) => error.code === 'INVALID_ARGUMENT' && /Offset bounds are required/u.test(error.message),
+  );
+  assert.equal(consumer.commitCalls.length, 0);
+});
+
+test('KafkaJS runner handles a broker reset below retained history with bounds', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  topic.records.push(record(0, 100));
+  topic.nextOffsets[0] = 101n;
+  const iceberg = new MemorySink('iceberg', events);
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => ({ offset: entry.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, topic.records, [0], {
+    lowWatermarks: [100n],
+  });
+
+  await runFastKafkaJsSink(consumer, coordinator, {
+    fetchOffsetBounds: async () => [{ partition: 0, low: 100n, high: 101n }],
+  });
+
+  assert.equal(consumer.seekCalls[0].offset, '100');
+  assert.deepEqual(iceberg.rows, [{ offset: '100' }]);
+  assert.equal(consumer.groupOffsets[0], 101n);
+});
+
+test('KafkaJS runner reports the broker reset when new-source bounds are omitted', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  topic.records.push(record(0, 100));
+  topic.nextOffsets[0] = 101n;
+  const iceberg = new MemorySink('iceberg', events);
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => ({ offset: entry.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, topic.records, [0], {
+    lowWatermarks: [100n],
+  });
+
+  await assert.rejects(runFastKafkaJsSink(consumer, coordinator),
+    (error) => error.code === 'BROKER_OFFSET_AHEAD');
+  assert.equal(consumer.commitCalls.length, 0);
+  assert.deepEqual(iceberg.rows, []);
+});
+
+test('KafkaJS runner validates retention only for assigned partitions', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 2);
+  topic.records.push(record(0, 200));
+  topic.nextOffsets = [201n, 201n];
+  const iceberg = new MemorySink('iceberg', events);
+  iceberg.offsets.set(0, 200n);
+  iceberg.offsets.set(1, 0n);
+  iceberg.initialized = true;
+  iceberg.epoch = 1n;
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => ({ offset: entry.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, topic.records, [0n, 0n], {
+    assignment: [0],
+    lowWatermarks: [0n, 100n],
+  });
+
+  await runFastKafkaJsSink(consumer, coordinator, {
+    fetchOffsetBounds: async () => [
+      { partition: 0, low: 0n, high: 201n },
+      { partition: 1, low: 100n, high: 201n },
+    ],
+  });
+
+  assert.deepEqual(consumer.commitCalls[0].map(({ partition, offset }) => [partition, offset]), [
+    [0, '201'],
+  ]);
+  assert.equal(iceberg.offsets.get(1), 0n);
+});
+
+test('KafkaJS runner compares in-flight high watermarks to their request checkpoint', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  const produced = topic.produce(2);
+  const iceberg = new MemorySink('iceberg', events);
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => ({ offset: entry.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, produced);
+  let boundsReads = 0;
+  let resolveStaleBounds;
+  const makeBatch = (entry) => ({
+    batch: {
+      topic: 'orders',
+      partition: 0,
+      fetchedOffset: entry.offset.toString(),
+      messages: [{ offset: entry.offset.toString(), key: entry.key, value: entry.value }],
+    },
+    isRunning: () => true,
+    isStale: () => false,
+    resolveOffset: () => {},
+    heartbeat: async () => {},
+  });
+  consumer.run = async ({ eachBatch }) => {
+    await consumer.emit('group_join', {
+      payload: { memberAssignment: { orders: [0] } },
+    });
+    const first = eachBatch(makeBatch(produced[0]));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const second = eachBatch(makeBatch(produced[1]));
+    while (!resolveStaleBounds) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(iceberg.offsets.get(0), 1n);
+    resolveStaleBounds([{ partition: 0, low: 0n, high: 0n }]);
+    await Promise.all([first, second]);
+  };
+
+  await runFastKafkaJsSink(consumer, coordinator, {
+    maxBatchWaitMs: 20,
+    offsetBoundsCheckIntervalMs: 10,
+    fetchOffsetBounds: async () => {
+      boundsReads += 1;
+      if (boundsReads === 1) {
+        return [{ partition: 0, low: 0n, high: 0n }];
+      }
+      return new Promise((resolve) => { resolveStaleBounds = resolve; });
+    },
+  });
+
+  assert.equal(boundsReads, 2);
+  assert.equal(iceberg.offsets.get(0), 2n);
+  assert.equal(consumer.groupOffsets[0], 2n);
+});
+
+test('KafkaJS runner commits sink progress when onProgress throws', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  topic.produce(1);
+  const iceberg = new MemorySink('iceberg', events);
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => ({ offset: entry.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, topic.records);
+  const progressError = new Error('metrics endpoint unavailable');
+  const reported = [];
+
+  await runFastKafkaJsSink(consumer, coordinator, {
+    onProgress: () => { throw progressError; },
+    onError: (error) => { reported.push(error); },
+  });
+
+  assert.equal(consumer.groupOffsets[0], 1n);
+  assert.deepEqual(reported, [progressError]);
+});
+
+test('KafkaJS runner leaves a stale batch for the next group member', async () => {
+  const events = [];
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
+  topic.produce(1);
+  const iceberg = new MemorySink('iceberg', events);
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter: iceberg,
+    mapRecord: (entry) => ({ offset: entry.offset }),
+  }], 1n);
+  const consumer = new FakeKafkaJsConsumer(topic, topic.records);
+
+  await runFastKafkaJsSink(consumer, coordinator, {
+    onProgress: () => { consumer.stale = true; },
+  });
+
+  assert.equal(iceberg.offsets.get(0), 1n);
+  assert.equal(consumer.groupOffsets[0], 0n);
+  assert.equal(consumer.commitCalls.length, 0);
 });
 
 test('KafkaJS runner honors an explicit starting offset for a partition', async () => {
@@ -738,7 +1183,7 @@ test('KafkaJS runner honors an explicit starting offset for a partition', async 
   }], 1n);
   const consumer = new FakeKafkaJsConsumer(topic, topic.records, [0]);
 
-  await runKafkaJsSink(consumer, coordinator, {
+  await runFastKafkaJsSink(consumer, coordinator, {
     initialOffsets: new Map([[0, 50n]]),
     fetchOffsetBounds: async () => [{ partition: 0, low: 0n, high: 51n }],
   });
@@ -779,7 +1224,7 @@ test('KafkaJS runner can recover a failed assignment on the next rebalance', asy
     });
   };
 
-  await runKafkaJsSink(consumer, coordinator, {
+  await runFastKafkaJsSink(consumer, coordinator, {
     fetchOffsetBounds: async () => {
       boundsCalls += 1;
       if (boundsCalls === 1) throw new Error('temporary bounds lookup failure');
@@ -833,7 +1278,7 @@ test('KafkaJS runner buffers concurrent partition batches into one sink write', 
     })));
   };
 
-  await runKafkaJsSink(consumer, coordinator, {
+  await runFastKafkaJsSink(consumer, coordinator, {
     maxBatchWaitMs: 20,
     onProgress: () => { progressCalls += 1; },
     onAssignment: (starts) => { assigned = starts; },

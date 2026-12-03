@@ -24,3 +24,52 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
+
+  kafka-integration:
+    runs-on: ubuntu-latest
+    services:
+      kafka:
+        image: apache/kafka:4.4.0
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "bash -c 'echo > /dev/tcp/localhost/9092'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+          cache: npm
+      - run: npm ci
+      - run: npm run test:integration:kafka
+        env:
+          KAFKA_BROKERS: localhost:9092
+
+  catalog-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+          cache: npm
+      - name: Checkout sibling projects
+        run: |
+          git clone --depth 1 https://github.com/Lakehouse-Typescript/iceberg-typescript.git ../iceberg-typescript
+          git clone --depth 1 https://github.com/Lakehouse-Typescript/iceberg-sql.git ../iceberg-sql
+          git clone --depth 1 https://github.com/Lakehouse-Typescript/iceberg-catalog.git ../iceberg-catalog
+          git clone --depth 1 https://github.com/Lakehouse-Typescript/delta-lake-ts.git ../delta-lake-ts
+      - run: npm ci
+      - run: npm ci --prefix ../iceberg-typescript
+      - run: npm run build --prefix ../iceberg-typescript
+      - run: npm ci --prefix ../iceberg-sql
+      - run: npm install --prefix ../iceberg-sql --no-save --package-lock=false ../iceberg-typescript
+      - run: npm run build --prefix ../iceberg-sql
+      - run: npm ci --prefix ../delta-lake-ts
+      - run: npm run build --prefix ../delta-lake-ts
+      - run: npm ci --prefix ../iceberg-catalog
+      - run: npm run build --prefix ../iceberg-catalog
+      - run: npm run test:integration:catalog

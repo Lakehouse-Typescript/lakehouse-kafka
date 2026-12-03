@@ -49,6 +49,10 @@ export class FakeKafkaJsConsumer {
       BigInt(groupOffsets[partition] ?? 0));
     this.failCommit = options.failCommit ?? false;
     this.ignoreSeek = options.ignoreSeek ?? false;
+    this.lowWatermarks = options.lowWatermarks ?? [];
+    this.assignment = options.assignment ??
+      Array.from({ length: topic.partitionCount }, (_, index) => index);
+    this.stale = false;
     this.connectCalls = 0;
     this.disconnectCalls = 0;
     this.commitCalls = [];
@@ -86,18 +90,22 @@ export class FakeKafkaJsConsumer {
       await listener({
         payload: {
           memberAssignment: {
-            [this.topic.name]: Array.from({ length: this.topic.partitionCount }, (_, index) => index),
+            [this.topic.name]: this.assignment,
           },
         },
       });
     }
-    for (let partition = 0; partition < this.topic.partitionCount; partition += 1) {
+    for (const partition of this.assignment) {
       let start = this.groupOffsets[partition];
       const initialSeek = this.pendingSeeks.get(partition);
       this.pendingSeeks.delete(partition);
       if (initialSeek && !this.ignoreSeek) {
         start = BigInt(initialSeek.offset);
       }
+      const low = BigInt(this.lowWatermarks instanceof Map
+        ? this.lowWatermarks.get(partition) ?? 0n
+        : this.lowWatermarks[partition] ?? 0n);
+      if (start < low) start = low;
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const messages = this.records
           .filter((record) => record.partition === partition && record.offset >= start)
@@ -120,7 +128,7 @@ export class FakeKafkaJsConsumer {
             messages,
           },
           isRunning: () => true,
-          isStale: () => false,
+          isStale: () => this.stale,
           resolveOffset: (offset) => this.resolved.push({ partition, offset }),
           heartbeat: async () => {},
         });
@@ -131,6 +139,7 @@ export class FakeKafkaJsConsumer {
         }
         if (!this.ignoreSeek) {
           start = BigInt(requestedSeek.offset);
+          if (start < low) start = low;
         }
       }
     }

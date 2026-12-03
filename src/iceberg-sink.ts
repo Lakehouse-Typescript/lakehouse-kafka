@@ -2,9 +2,9 @@ import { KafkaLakehouseError } from './errors.js';
 import { deduplicateRecordsWithRows } from './batch.js';
 import {
   checkpointFromPersisted,
-  checkTopicIdentity,
   deterministicCommitId,
   icebergCheckpointKey,
+  icebergTableCheckpointKey,
   legacyIcebergCheckpointKey,
   mergeNextOffsets,
   offsetBigInt,
@@ -23,6 +23,8 @@ import type {
   SinkCheckpoint,
   SourceCheckpointOptions,
 } from './types.js';
+import { isCommitConflict, normalizeWriterEpoch, TopicIdentityResetGuard } from './sink-utils.js';
+import { SKIPPED_ROW } from './skipped-row.js';
 
 export interface IcebergSinkOptions extends SourceCheckpointOptions {
   readonly branch?: string;
@@ -33,7 +35,7 @@ export interface IcebergSinkOptions extends SourceCheckpointOptions {
 
 interface Candidate<Row extends Record<string, unknown>> {
   readonly record: KafkaRecord;
-  readonly row: Row;
+  readonly row: Row | typeof SKIPPED_ROW;
 }
 
 function makeCandidates<Row extends Record<string, unknown>>(
@@ -44,35 +46,76 @@ function makeCandidates<Row extends Record<string, unknown>>(
   return batch.records.map((record, index) => ({ record, row: batch.rows[index]! }));
 }
 
+function branchesAtCurrentHead(
+  metadata: Parameters<typeof readIcebergCheckpoint>[0],
+  branch: string,
+): string[] {
+  const head = branch === 'main'
+    ? metadata['current-snapshot-id']
+    : metadata.refs?.[branch]?.['snapshot-id'];
+  if (head === undefined || head === null) {
+    return [branch];
+  }
+  const headId = String(head);
+  const aliases = Object.entries(metadata.refs ?? {})
+    .filter(([, ref]) => String(ref['snapshot-id']) === headId)
+    .map(([name]) => name);
+  return [...new Set([branch, ...aliases])];
+}
+
 function persistedFromMetadata(
   source: ResolvedKafkaSource,
   metadata: Parameters<typeof readIcebergCheckpoint>[0],
   branch: string,
+  allowExpired: boolean,
 ): PersistedCheckpoint | undefined {
-  const current = readIcebergCheckpoint(metadata, branch, icebergCheckpointKey(source));
-  const legacyKey = legacyIcebergCheckpointKey(source);
-  const legacy = legacyKey === undefined
-    ? undefined
-    : readIcebergCheckpoint(metadata, branch, legacyKey);
-  if (!current) {
-    return legacy;
+  let expired: unknown;
+  const currentKey = icebergCheckpointKey(source);
+  let current: PersistedCheckpoint | undefined;
+  const branches = branchesAtCurrentHead(metadata, branch);
+  try {
+    current = readIcebergCheckpoint(
+      metadata,
+      branch,
+      currentKey,
+      branches.map((name) => icebergTableCheckpointKey(source, name)),
+      source.topicIdentity,
+    );
+  } catch (error) {
+    if (!(error instanceof KafkaLakehouseError) || error.code !== 'CHECKPOINT_EXPIRED') {
+      throw error;
+    }
+    expired = error;
   }
-  if (!legacy || legacy.topicIdentity !== current.topicIdentity) {
+  if (current) {
+    // The new-key checkpoint already incorporated the legacy checkpoint when
+    // the source was migrated. Avoid walking expired history to read it again.
     return current;
   }
-  const nextOffsets = { ...current.nextOffsets };
-  for (const [partition, offset] of Object.entries(legacy.nextOffsets)) {
-    if (BigInt(offset) > BigInt(nextOffsets[partition] ?? '0')) {
-      nextOffsets[partition] = offset;
+  const legacyKey = legacyIcebergCheckpointKey(source);
+  if (legacyKey !== undefined) {
+    try {
+      const legacy = readIcebergCheckpoint(
+        metadata,
+        branch,
+        legacyKey,
+        branches.map((name) => `${legacyKey}.branch.${encodeURIComponent(name)}`),
+        source.topicIdentity,
+      );
+      if (legacy) {
+        return legacy;
+      }
+    } catch (error) {
+      if (!(error instanceof KafkaLakehouseError) || error.code !== 'CHECKPOINT_EXPIRED') {
+        throw error;
+      }
+      expired ??= error;
     }
   }
-  return {
-    ...current,
-    nextOffsets,
-    writerEpoch: BigInt(legacy.writerEpoch) > BigInt(current.writerEpoch)
-      ? legacy.writerEpoch
-      : current.writerEpoch,
-  };
+  if (expired && !allowExpired) {
+    throw expired;
+  }
+  return undefined;
 }
 
 function covers(
@@ -81,34 +124,6 @@ function covers(
 ): boolean {
   return records.every((record) =>
     (checkpoint.nextOffsets.get(record.partition) ?? 0n) > offsetBigInt(record.offset));
-}
-
-function normalizedEpoch(value: number | bigint): bigint {
-  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
-    throw new KafkaLakehouseError(
-      'INVALID_ARGUMENT',
-      'writerEpoch must be a safe integer or bigint',
-    );
-  }
-  const epoch = BigInt(value);
-  if (epoch < 0n) {
-    throw new KafkaLakehouseError('INVALID_ARGUMENT', 'writerEpoch must be non-negative');
-  }
-  return epoch;
-}
-
-function isConflict(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) {
-    return false;
-  }
-  const value = error as {
-    code?: unknown;
-    icebergCode?: unknown;
-    status?: unknown;
-    statusCode?: unknown;
-  };
-  return value.code === 'COMMIT_CONFLICT' || value.icebergCode === 'COMMIT_CONFLICT' ||
-    value.status === 409 || value.statusCode === 409;
 }
 
 function isUnknownCommit(error: unknown): boolean {
@@ -125,7 +140,7 @@ export class IcebergSinkAdapter {
 
   private readonly branch: string;
   private readonly conflictRetries: number;
-  private readonly approvedResets = new Set<string>();
+  private readonly identityGuard = new TopicIdentityResetGuard();
 
   constructor(
     private readonly catalog: IcebergCatalogLike,
@@ -154,7 +169,12 @@ export class IcebergSinkAdapter {
   async checkpoint(source?: ResolvedKafkaSource): Promise<SinkCheckpoint> {
     const resolved = source ?? await this.resolvedSource();
     const { metadata } = await this.catalog.loadTableMetadata(this.identifier);
-    const persisted = persistedFromMetadata(resolved, metadata, this.branch);
+    const persisted = persistedFromMetadata(
+      resolved,
+      metadata,
+      this.branch,
+      this.options.initialization === 'allow-existing',
+    );
     if (!persisted && this.hasBranchHistory(metadata) &&
       this.options.initialization !== 'allow-existing') {
       throw new KafkaLakehouseError(
@@ -164,7 +184,11 @@ export class IcebergSinkAdapter {
       );
     }
     const checkpoint = checkpointFromPersisted(this.name, persisted);
-    const reset = await this.checkIdentity(checkpoint, resolved.topicIdentity);
+    const reset = await this.identityGuard.check(
+      checkpoint,
+      resolved.topicIdentity,
+      this.options.acceptTopicReset,
+    );
     if (!reset) {
       return checkpoint;
     }
@@ -191,7 +215,7 @@ export class IcebergSinkAdapter {
         `Record topic ${mismatchedTopic.topic} does not match source topic ${resolved.topic}`,
       );
     }
-    const epoch = normalizedEpoch(writerEpoch);
+    const epoch = normalizeWriterEpoch(writerEpoch);
     const candidates = makeCandidates(records, inputRows);
     const commitId = deterministicCommitId(resolved, records);
     let lastConflict: unknown;
@@ -208,6 +232,7 @@ export class IcebergSinkAdapter {
               resolved,
               transaction.table.metadata,
               this.branch,
+              this.options.initialization === 'allow-existing',
             );
             if (!persisted && this.hasBranchHistory(transaction.table.metadata) &&
               this.options.initialization !== 'allow-existing') {
@@ -218,7 +243,11 @@ export class IcebergSinkAdapter {
               );
             }
             const previous = checkpointFromPersisted(this.name, persisted);
-            const reset = await this.checkIdentity(previous, resolved.topicIdentity);
+            const reset = await this.identityGuard.check(
+              previous,
+              resolved.topicIdentity,
+              this.options.acceptTopicReset,
+            );
             if (previous.writerEpoch > epoch) {
               throw new KafkaLakehouseError(
                 'WRITER_FENCED',
@@ -241,8 +270,11 @@ export class IcebergSinkAdapter {
               writerEpoch: epoch.toString(),
               commitId,
             };
+            const acceptedRows = accepted
+              .filter(({ row }) => row !== SKIPPED_ROW)
+              .map(({ row }) => row as Record<string, unknown>);
             await transaction.append(
-              accepted.map(({ row }) => row),
+              acceptedRows,
               {
                 ...(this.branch !== 'main' && { branch: this.branch }),
                 snapshotSummary: {
@@ -252,7 +284,10 @@ export class IcebergSinkAdapter {
                 },
               },
             );
-            insertedRows = accepted.length;
+            transaction.updateProperties({
+              [icebergTableCheckpointKey(resolved, this.branch)]: JSON.stringify(nextCheckpoint),
+            });
+            insertedRows = acceptedRows.length;
             committedCheckpoint = checkpointFromPersisted(this.name, nextCheckpoint);
           },
           { retries: 0 },
@@ -260,7 +295,7 @@ export class IcebergSinkAdapter {
         const checkpoint = committedCheckpoint ?? await this.checkpoint(resolved);
         return { checkpoint, insertedRows, commitId };
       } catch (error) {
-        if (isConflict(error) && attempt < this.conflictRetries) {
+        if (isCommitConflict(error) && attempt < this.conflictRetries) {
           lastConflict = error;
           continue;
         }
@@ -287,27 +322,6 @@ export class IcebergSinkAdapter {
     return head !== undefined && head !== null && head !== -1 && head !== -1n && head !== '-1';
   }
 
-  private async checkIdentity(
-    checkpoint: SinkCheckpoint,
-    currentIdentity: string,
-  ): Promise<boolean> {
-    const previousIdentity = checkpoint.topicIdentity;
-    const key = previousIdentity === undefined
-      ? undefined
-      : `${previousIdentity}\u0000${currentIdentity}`;
-    if (key && this.approvedResets.has(key)) {
-      return true;
-    }
-    const reset = await checkTopicIdentity(
-      checkpoint,
-      currentIdentity,
-      this.options.acceptTopicReset,
-    );
-    if (reset && key) {
-      this.approvedResets.add(key);
-    }
-    return reset;
-  }
 }
 
 export type IcebergSink = IcebergSinkAdapter;

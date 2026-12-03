@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { KafkaLakehouseError } from './errors.js';
 import { offsetBigInt, offsetPartition } from './checkpoint.js';
+import { SKIPPED_ROW } from './skipped-row.js';
 import type { KafkaRecord } from './types.js';
 
 /** Drops exact duplicate deliveries and rejects conflicting records at one offset. */
@@ -28,24 +29,25 @@ export function deduplicateBatch(records: readonly KafkaRecord[]): KafkaRecord[]
 export function deduplicateRecordsWithRows<Row extends Record<string, unknown>>(
   records: readonly KafkaRecord[],
   rows: readonly unknown[],
-): { readonly records: KafkaRecord[]; readonly rows: Row[] } {
+): { readonly records: KafkaRecord[]; readonly rows: (Row | typeof SKIPPED_ROW)[] } {
   if (records.length !== rows.length) {
     throw new KafkaLakehouseError(
       'INVALID_ARGUMENT',
       'The row mapper must return one row for every Kafka record',
     );
   }
-  const unique = new Map<string, { record: KafkaRecord; row: Row }>();
+  const unique = new Map<string, { record: KafkaRecord; row: Row | typeof SKIPPED_ROW }>();
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index]!;
     const inputRow = rows[index];
-    if (typeof inputRow !== 'object' || inputRow === null || Array.isArray(inputRow)) {
+    if (inputRow !== SKIPPED_ROW &&
+      (typeof inputRow !== 'object' || inputRow === null || Array.isArray(inputRow))) {
       throw new KafkaLakehouseError(
         'INVALID_ARGUMENT',
         `The row mapper must return an object for Kafka record ${index}`,
       );
     }
-    const row = inputRow as Row;
+    const row = inputRow as Row | typeof SKIPPED_ROW;
     offsetPartition(record.partition);
     const offset = offsetBigInt(record.offset);
     const key = `${record.topic}\u0000${record.partition}\u0000${offset}`;

@@ -1,6 +1,7 @@
 import { KafkaLakehouseError } from './errors.js';
 import { deduplicateBatch } from './batch.js';
 import { lowestNextOffset, offsetBigInt, resolveSource } from './checkpoint.js';
+import { SKIPPED_ROW } from './skipped-row.js';
 import type {
   KafkaRecord,
   KafkaSource,
@@ -27,17 +28,28 @@ export interface FanoutResult {
 
 export interface KafkaLakehouseSinkOptions {
   readonly writerEpoch?: bigint;
+  readonly onPoisonBatch?: (failure: PoisonBatchFailure) => 'retry' | 'skip' | Promise<'retry' | 'skip'>;
+}
+
+export interface PoisonBatchFailure {
+  readonly records: readonly KafkaRecord[];
+  readonly failures: readonly {
+    readonly sink: string;
+    readonly record?: KafkaRecord;
+    readonly error: unknown;
+  }[];
 }
 
 export class SinkFanoutError extends KafkaLakehouseError {
   readonly statuses: ReadonlyMap<string, SinkProgress>;
 
-  constructor(statuses: ReadonlyMap<string, SinkProgress>) {
+  constructor(statuses: ReadonlyMap<string, SinkProgress>, options?: ErrorOptions) {
     const failed = [...statuses.values()].filter(({ confirmed }) => !confirmed)
       .map(({ sink }) => sink);
     super(
       'SINK_COMMIT_FAILED',
       `Kafka batch was not confirmed by every sink: ${failed.join(', ')}`,
+      options,
     );
     this.name = 'SinkFanoutError';
     this.statuses = statuses;
@@ -69,6 +81,7 @@ function lag(
 export class KafkaLakehouseSink {
   private readonly sinkList: readonly SinkBinding[];
   private readonly writerEpoch: bigint;
+  private readonly onPoisonBatch: KafkaLakehouseSinkOptions['onPoisonBatch'];
   private latestStatuses = new Map<string, SinkProgress>();
 
   constructor(
@@ -79,6 +92,9 @@ export class KafkaLakehouseSink {
     const writerEpoch = typeof writerEpochOrOptions === 'bigint'
       ? writerEpochOrOptions
       : writerEpochOrOptions.writerEpoch ?? 0n;
+    this.onPoisonBatch = typeof writerEpochOrOptions === 'bigint'
+      ? undefined
+      : writerEpochOrOptions.onPoisonBatch;
     if (sinks.length === 0) {
       throw new KafkaLakehouseError('INVALID_ARGUMENT', 'At least one lakehouse sink is required');
     }
@@ -171,45 +187,131 @@ export class KafkaLakehouseSink {
       throw new SinkFanoutError(statuses);
     }
 
-    const attempts = await Promise.allSettled(this.sinkList.map(async ({ adapter, mapRecord }) => {
-      const rows = await Promise.all(unique.map((record) => mapRecord(record, source)));
-      return adapter.writeBatch(unique, rows, this.writerEpoch, source);
-    }));
-    const statuses = new Map<string, SinkProgress>();
-    for (let index = 0; index < this.sinkList.length; index += 1) {
-      const { adapter } = this.sinkList[index]!;
-      const attempt = attempts[index]!;
-      if (attempt.status === 'fulfilled') {
-        const checkpoint = attempt.value.checkpoint;
-        const complete = [...target].every(([partition, next]) =>
-          (checkpoint.nextOffsets.get(partition) ?? 0n) >= next);
-        statuses.set(adapter.name, {
-          sink: adapter.name,
-          confirmed: complete,
-          checkpoint,
-          lagByPartition: lag(target, checkpoint),
-          insertedRows: attempt.value.insertedRows,
-          ...(!complete && {
-            error: new KafkaLakehouseError(
-              'INVALID_CHECKPOINT',
-              `Sink ${adapter.name} returned before the batch offsets were durable`,
-            ),
-          }),
-        });
-      } else {
-        let checkpoint = before.get(adapter.name);
+    type MappingOutcome =
+      | { readonly ok: true; readonly row: unknown }
+      | { readonly ok: false; readonly record: KafkaRecord; readonly error: unknown };
+    const mappingAttempts = await Promise.all(this.sinkList.map(async ({ adapter, mapRecord }) => ({
+      sink: adapter.name,
+      outcomes: await Promise.all(unique.map(async (record): Promise<MappingOutcome> => {
         try {
-          checkpoint = await adapter.checkpoint(source);
-        } catch {
-          // Keep the last known durable checkpoint when this refresh is unavailable.
+          return { ok: true, row: await mapRecord(record, source) };
+        } catch (error) {
+          return { ok: false, record, error };
         }
+      })),
+    })));
+    const mappingFailures = mappingAttempts.flatMap(({ sink, outcomes }) => outcomes.flatMap((outcome) =>
+      outcome.ok ? [] : [{ sink, record: outcome.record, error: outcome.error }]));
+    const skipped = mappingFailures.length > 0;
+    const rowsBySink = new Map<string, readonly unknown[]>();
+
+    if (mappingFailures.length > 0) {
+      const statuses = new Map<string, SinkProgress>();
+      for (const { adapter } of this.sinkList) {
+        const error = mappingFailures.find(({ sink }) => sink === adapter.name)?.error ??
+          mappingFailures[0]!.error;
+        const checkpoint = before.get(adapter.name);
         statuses.set(adapter.name, {
           sink: adapter.name,
           confirmed: false,
           ...(checkpoint && { checkpoint }),
           lagByPartition: lag(target, checkpoint),
-          error: attempt.reason,
+          error,
         });
+      }
+      this.latestStatuses = statuses;
+      let decision: 'retry' | 'skip';
+      try {
+        decision = await this.onPoisonBatch?.({ records: unique, failures: mappingFailures }) ?? 'retry';
+      } catch (cause) {
+        throw new SinkFanoutError(statuses, { cause });
+      }
+      if (decision !== 'skip') {
+        throw new SinkFanoutError(statuses);
+      }
+      for (const { adapter } of this.sinkList) {
+        rowsBySink.set(adapter.name, unique.map(() => SKIPPED_ROW));
+      }
+    } else {
+      for (const attempt of mappingAttempts) {
+        rowsBySink.set(attempt.sink, attempt.outcomes.map((outcome) => {
+          if (!outcome.ok) {
+            throw new Error('Mapping outcome changed after successful validation');
+          }
+          return outcome.row;
+        }));
+      }
+    }
+
+    const writeBatch = (rows: ReadonlyMap<string, readonly unknown[]>) =>
+      Promise.allSettled(this.sinkList.map(({ adapter }) =>
+        adapter.writeBatch(unique, rows.get(adapter.name)!, this.writerEpoch, source)));
+    const statusesFrom = async (
+      attempts: readonly PromiseSettledResult<Awaited<ReturnType<SinkBinding['adapter']['writeBatch']>>>[],
+    ): Promise<Map<string, SinkProgress>> => {
+      const statuses = new Map<string, SinkProgress>();
+      for (let index = 0; index < this.sinkList.length; index += 1) {
+        const { adapter } = this.sinkList[index]!;
+        const attempt = attempts[index]!;
+        if (attempt.status === 'fulfilled') {
+          const checkpoint = attempt.value.checkpoint;
+          const complete = [...target].every(([partition, next]) =>
+            (checkpoint.nextOffsets.get(partition) ?? 0n) >= next);
+          statuses.set(adapter.name, {
+            sink: adapter.name,
+            confirmed: complete,
+            checkpoint,
+            lagByPartition: lag(target, checkpoint),
+            insertedRows: attempt.value.insertedRows,
+            ...(!complete && {
+              error: new KafkaLakehouseError(
+                'INVALID_CHECKPOINT',
+                `Sink ${adapter.name} returned before the batch offsets were durable`,
+              ),
+            }),
+          });
+        } else {
+          let checkpoint = before.get(adapter.name);
+          try {
+            checkpoint = await adapter.checkpoint(source);
+          } catch {
+            // Keep the last known durable checkpoint when this refresh is unavailable.
+          }
+          statuses.set(adapter.name, {
+            sink: adapter.name,
+            confirmed: false,
+            ...(checkpoint && { checkpoint }),
+            lagByPartition: lag(target, checkpoint),
+            error: attempt.reason,
+          });
+        }
+      }
+      return statuses;
+    };
+
+    let attempts = await writeBatch(rowsBySink);
+    let statuses = await statusesFrom(attempts);
+    if ([...statuses.values()].some(({ confirmed }) => !confirmed) && !skipped) {
+      this.latestStatuses = statuses;
+      const failures = [...statuses.values()]
+        .filter(({ confirmed }) => !confirmed)
+        .map(({ sink, error }) => ({
+          sink,
+          error: error ?? new Error(`Sink ${sink} did not confirm the batch`),
+        }));
+      let decision: 'retry' | 'skip';
+      try {
+        decision = await this.onPoisonBatch?.({ records: unique, failures }) ?? 'retry';
+      } catch (cause) {
+        throw new SinkFanoutError(statuses, { cause });
+      }
+      if (decision === 'skip') {
+        const skippedRows = new Map(this.sinkList.map(({ adapter }) => [
+          adapter.name,
+          unique.map(() => SKIPPED_ROW),
+        ]));
+        attempts = await writeBatch(skippedRows);
+        statuses = await statusesFrom(attempts);
       }
     }
     this.latestStatuses = statuses;

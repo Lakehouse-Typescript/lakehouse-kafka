@@ -107,6 +107,13 @@ export function icebergCheckpointKey(source: ResolvedKafkaSource): string {
   return `${SNAPSHOT_CHECKPOINT_PREFIX}${encodeSegment(source.sourceId)}`;
 }
 
+export function icebergTableCheckpointKey(
+  source: ResolvedKafkaSource,
+  branch: string,
+): string {
+  return `${icebergCheckpointKey(source)}.branch.${encodeSegment(branch)}`;
+}
+
 export function legacyIcebergCheckpointKey(source: ResolvedKafkaSource): string | undefined {
   return source.legacySourceId === undefined
     ? undefined
@@ -173,10 +180,52 @@ export function icebergHead(
   return snapshotIdBigInt(value, `Iceberg branch ${branch} has an invalid snapshot ID`);
 }
 
+function parsePersistedCheckpoint(encoded: string, location: string): PersistedCheckpoint {
+  try {
+    const value: unknown = JSON.parse(encoded);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('Malformed checkpoint');
+    }
+    const candidate = value as Record<string, unknown>;
+    if (typeof candidate.topicIdentity !== 'string' || candidate.topicIdentity.length === 0 ||
+      typeof candidate.writerEpoch !== 'string' ||
+      typeof candidate.commitId !== 'string' ||
+      !candidate.nextOffsets || typeof candidate.nextOffsets !== 'object' ||
+      Array.isArray(candidate.nextOffsets)) {
+      throw new Error('Malformed checkpoint');
+    }
+    const nextOffsets = candidate.nextOffsets as Record<string, unknown>;
+    for (const [partition, offset] of Object.entries(nextOffsets)) {
+      if (!/^(0|[1-9]\d*)$/u.test(partition) ||
+        !Number.isSafeInteger(Number(partition)) || typeof offset !== 'string' ||
+        !/^\d+$/u.test(offset)) {
+        throw new Error('Malformed offsets');
+      }
+    }
+    if (!/^\d+$/u.test(candidate.writerEpoch)) {
+      throw new Error('Malformed writer epoch');
+    }
+    return {
+      topicIdentity: candidate.topicIdentity,
+      nextOffsets: nextOffsets as Record<string, string>,
+      writerEpoch: candidate.writerEpoch,
+      commitId: candidate.commitId,
+    };
+  } catch (cause) {
+    throw new KafkaLakehouseError(
+      'INVALID_CHECKPOINT',
+      `Invalid Kafka checkpoint in ${location}`,
+      { cause },
+    );
+  }
+}
+
 export function readIcebergCheckpoint(
   metadata: IcebergMetadataLike,
   branch: string,
   key: string,
+  propertyKey: string | readonly string[] = key,
+  expectedTopicIdentity?: string,
 ): PersistedCheckpoint | undefined {
   const snapshots = new Map<bigint, IcebergSnapshotLike>();
   for (const snapshot of metadata.snapshots ?? []) {
@@ -194,6 +243,7 @@ export function readIcebergCheckpoint(
   }
   let snapshotId = icebergHead(metadata, branch);
   const visited = new Set<bigint>();
+  let expired: KafkaLakehouseError | undefined;
   while (snapshotId !== undefined) {
     if (visited.has(snapshotId)) {
       throw new KafkaLakehouseError(
@@ -204,67 +254,77 @@ export function readIcebergCheckpoint(
     visited.add(snapshotId);
     const snapshot = snapshots.get(snapshotId);
     if (!snapshot) {
-      throw new KafkaLakehouseError(
+      expired = new KafkaLakehouseError(
         'CHECKPOINT_EXPIRED',
         `Iceberg checkpoint ancestry is missing snapshot ${snapshotId}; ` +
           'retain source checkpoint snapshots or explicitly initialize a new stream',
       );
+      break;
     }
     const encoded = snapshot.summary?.[key];
     if (encoded !== undefined) {
-      try {
-        const value: unknown = JSON.parse(encoded);
-        if (!value || typeof value !== 'object' || Array.isArray(value)) {
-          throw new Error('Malformed checkpoint');
-        }
-        const candidate = value as Record<string, unknown>;
-        if (typeof candidate.topicIdentity !== 'string' || candidate.topicIdentity.length === 0 ||
-          typeof candidate.writerEpoch !== 'string' ||
-          typeof candidate.commitId !== 'string' ||
-          !candidate.nextOffsets || typeof candidate.nextOffsets !== 'object' ||
-          Array.isArray(candidate.nextOffsets)) {
-          throw new Error('Malformed checkpoint');
-        }
-        const nextOffsets = candidate.nextOffsets as Record<string, unknown>;
-        for (const [partition, offset] of Object.entries(nextOffsets)) {
-          if (!/^(0|[1-9]\d*)$/u.test(partition) ||
-            !Number.isSafeInteger(Number(partition)) || typeof offset !== 'string' ||
-            !/^\d+$/u.test(offset)) {
-            throw new Error('Malformed offsets');
-          }
-        }
-        if (!/^\d+$/u.test(candidate.writerEpoch)) {
-          throw new Error('Malformed writer epoch');
-        }
-        return {
-          topicIdentity: candidate.topicIdentity,
-          nextOffsets: nextOffsets as Record<string, string>,
-          writerEpoch: candidate.writerEpoch,
-          commitId: candidate.commitId,
-        };
-      } catch (cause) {
-        throw new KafkaLakehouseError(
-          'INVALID_CHECKPOINT',
-          `Invalid Kafka checkpoint in Iceberg snapshot ${snapshotId}`,
-          { cause },
-        );
-      }
+      return parsePersistedCheckpoint(encoded, `Iceberg snapshot ${snapshotId}`);
     }
     const parent = snapshot['parent-snapshot-id'];
     if (parent === undefined || parent === null) {
-      return undefined;
+      break;
     }
     snapshotId = snapshotIdBigInt(
       parent,
       `Iceberg snapshot ${snapshotId} has an invalid parent snapshot ID`,
     );
     if (!snapshots.has(snapshotId)) {
-      throw new KafkaLakehouseError(
+      expired = new KafkaLakehouseError(
         'CHECKPOINT_EXPIRED',
         `Iceberg checkpoint ancestry no longer contains parent snapshot ${snapshotId}; ` +
           'retain source checkpoint snapshots or explicitly initialize a new stream',
       );
+      break;
     }
+  }
+  const propertyKeys = typeof propertyKey === 'string' ? [propertyKey] : propertyKey;
+  const candidates = propertyKeys.flatMap((candidateKey) => {
+    const encoded = metadata.properties?.[candidateKey];
+    return encoded === undefined
+      ? []
+      : [parsePersistedCheckpoint(encoded, `Iceberg table property ${candidateKey}`)];
+  });
+  const matchingIdentity = expectedTopicIdentity === undefined
+    ? []
+    : candidates.filter(({ topicIdentity }) => topicIdentity === expectedTopicIdentity);
+  const selected = matchingIdentity.length > 0 ? matchingIdentity : candidates;
+  if (selected.length > 0) {
+    const identities = new Set(selected.map(({ topicIdentity }) => topicIdentity));
+    if (identities.size > 1) {
+      throw new KafkaLakehouseError(
+        'INVALID_CHECKPOINT',
+        'Iceberg branch checkpoint properties disagree about topic identity',
+      );
+    }
+    const nextOffsets: Record<string, string> = {};
+    let writerEpoch = 0n;
+    let commitId = selected[0]!.commitId;
+    for (const candidate of selected) {
+      const candidateEpoch = BigInt(candidate.writerEpoch);
+      if (candidateEpoch > writerEpoch) {
+        writerEpoch = candidateEpoch;
+        commitId = candidate.commitId;
+      }
+      for (const [partition, offset] of Object.entries(candidate.nextOffsets)) {
+        if (BigInt(offset) > BigInt(nextOffsets[partition] ?? '0')) {
+          nextOffsets[partition] = offset;
+        }
+      }
+    }
+    return {
+      topicIdentity: selected[0]!.topicIdentity,
+      nextOffsets,
+      writerEpoch: writerEpoch.toString(),
+      commitId,
+    };
+  }
+  if (expired) {
+    throw expired;
   }
   return undefined;
 }
