@@ -1,4 +1,4 @@
-import { checkTopicIdentity } from './checkpoint.js';
+import { checkTopicIdentity } from './source-identity.js';
 import { KafkaLakehouseError } from './errors.js';
 import type { SinkCheckpoint, TopicResetApproval } from './types.js';
 

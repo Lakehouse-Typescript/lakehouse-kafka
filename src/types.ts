@@ -37,6 +37,8 @@ export interface SinkCheckpoint {
   readonly sink: string;
   readonly topicIdentity?: string;
   readonly nextOffsets: ReadonlyMap<number, bigint>;
+  /** Iceberg offsets published by cherry-pick beyond the safe replay position. */
+  readonly pickedOffsets?: ReadonlyMap<number, readonly OffsetRange[]>;
   readonly writerEpoch: bigint;
   readonly initialized: boolean;
 }
@@ -65,7 +67,8 @@ export interface SinkAdapter {
 }
 
 export type RowMapper<Row extends Record<string, unknown>> =
-  (record: KafkaRecord, source: ResolvedKafkaSource) => Row | Promise<Row>;
+  (record: KafkaRecord, source: ResolvedKafkaSource) =>
+    Row | undefined | Promise<Row | undefined>;
 
 export interface SinkBinding {
   readonly adapter: SinkAdapter;
@@ -93,6 +96,7 @@ export interface IcebergSnapshotLike {
 }
 
 export interface IcebergMetadataLike {
+  readonly 'table-uuid'?: string;
   readonly 'current-snapshot-id'?: bigint | number | string | null;
   readonly snapshots?: readonly IcebergSnapshotLike[];
   readonly refs?: Readonly<Record<string, { readonly 'snapshot-id': bigint | number | string }>>;
@@ -100,6 +104,7 @@ export interface IcebergMetadataLike {
 }
 
 export interface IcebergAppendOptions {
+  readonly commitEmpty?: boolean;
   readonly branch?: string;
   readonly snapshotSummary?: Readonly<Record<string, string>>;
 }

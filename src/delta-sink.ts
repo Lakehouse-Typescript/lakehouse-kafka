@@ -4,12 +4,10 @@ import {
   deltaAppId,
   deltaSourcePrefix,
   legacyDeltaSourcePrefix,
-  offsetBigInt,
-  offsetPartition,
   parseDeltaAppId,
-  recordsAfterCheckpoint,
   resolveSource,
-} from './checkpoint.js';
+} from './source-identity.js';
+import { offsetBigInt, offsetPartition, recordsAfterCheckpoint } from './offset-utils.js';
 import type {
   CommitResult,
   DeltaTableLike,

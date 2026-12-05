@@ -28,20 +28,22 @@ rows.
 ## Install
 
 Use Node.js 22.15 or later for Iceberg sinks. If you use Delta Lake, use
-Node.js 24 or later because `delta-lake` requires it.
+Node.js 24 or later because `delta-typescript` requires it.
 
 ```sh
 npm install lakehouse-kafka kafkajs iceberg-typescript
 ```
 
-For Delta Lake, also install `delta-lake`:
+For Delta Lake, also install `delta-typescript`:
 
 ```sh
-npm install delta-lake
+npm install delta-typescript
 ```
 
 Before you run the example, create a Kafka topic and an Iceberg table. The
-table must have columns that match the row returned by `mapRecord` below.
+table must have columns that match the rows returned by `mapRecord` below.
+Return `undefined` from `mapRecord` to filter a record while the sink advances
+its Kafka checkpoint.
 
 ## Quick start: Iceberg
 
@@ -137,6 +139,11 @@ list. Its `mapRecord` function must turn each Kafka record into a Delta row.
 Choose where the consumer starts, how often it writes, and how it resumes after
 an error. See the [configuration guide](docs/configuration.md) for each option.
 
+## Documentation
+
+Generate the public TypeScript API reference with `npm run docs:api`. CI
+uploads the HTML as the `api-reference` artifact.
+
 ## Checks
 
 ```sh
@@ -145,7 +152,7 @@ npm run test:integration:catalog
 ```
 
 The catalog integration needs built sibling checkouts of `iceberg-typescript`,
-`iceberg-sql`, `iceberg-catalog`, and `delta-lake` (the repository folder is
+`iceberg-sql`, `iceberg-catalog`, and `delta-typescript` (the checkout folder is
 named `delta-lake-ts`). The Kafka integration
 creates a temporary topic, sends records, runs the consumer, and checks sink
 and group offsets. Set `KAFKA_BROKERS` to a broker that permits temporary topic

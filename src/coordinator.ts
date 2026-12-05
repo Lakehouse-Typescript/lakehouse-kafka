@@ -1,7 +1,9 @@
 import { KafkaLakehouseError } from './errors.js';
 import { deduplicateBatch } from './batch.js';
-import { lowestNextOffset, offsetBigInt, resolveSource } from './checkpoint.js';
+import { lowestNextOffset, offsetBigInt } from './offset-utils.js';
+import { resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
+import { isPickedOffset } from './iceberg-offset-ranges.js';
 import type {
   KafkaRecord,
   KafkaSource,
@@ -187,14 +189,80 @@ export class KafkaLakehouseSink {
       throw new SinkFanoutError(statuses);
     }
 
+    const higherEpoch = [...before.values()].reduce(
+      (maximum, checkpoint) => checkpoint.writerEpoch > maximum
+        ? checkpoint.writerEpoch
+        : maximum,
+      this.writerEpoch,
+    );
+    if (higherEpoch > this.writerEpoch) {
+      const error = new KafkaLakehouseError(
+        'WRITER_FENCED',
+        `Writer epoch ${this.writerEpoch} is fenced by epoch ${higherEpoch}`,
+      );
+      const statuses = new Map<string, SinkProgress>();
+      for (const { adapter } of this.sinkList) {
+        const checkpoint = before.get(adapter.name)!;
+        statuses.set(adapter.name, {
+          sink: adapter.name,
+          confirmed: false,
+          checkpoint,
+          lagByPartition: lag(target, checkpoint),
+          error,
+        });
+      }
+      this.latestStatuses = statuses;
+      throw new SinkFanoutError(statuses);
+    }
+
+    const pending = unique.filter((record) =>
+      this.sinkList.some(({ adapter }) => {
+        const checkpoint = before.get(adapter.name);
+        return !checkpoint ||
+          (checkpoint.nextOffsets.get(record.partition) ?? 0n) <=
+            offsetBigInt(record.offset);
+      }),
+    );
+    if (pending.length === 0) {
+      const statuses = new Map<string, SinkProgress>();
+      for (const { adapter } of this.sinkList) {
+        const checkpoint = before.get(adapter.name)!;
+        statuses.set(adapter.name, {
+          sink: adapter.name,
+          confirmed: true,
+          checkpoint,
+          lagByPartition: lag(target, checkpoint),
+        });
+      }
+      this.latestStatuses = statuses;
+      const checkpoints = [...statuses.values()].map(({ checkpoint }) =>
+        checkpoint!,
+      );
+      const safeOffsets = new Map([...target.keys()].map((partition) => [
+        partition,
+        lowestNextOffset(checkpoints, partition),
+      ]));
+      return { source, statuses, targetOffsets: target, safeOffsets };
+    }
+
     type MappingOutcome =
       | { readonly ok: true; readonly row: unknown }
       | { readonly ok: false; readonly record: KafkaRecord; readonly error: unknown };
     const mappingAttempts = await Promise.all(this.sinkList.map(async ({ adapter, mapRecord }) => ({
       sink: adapter.name,
-      outcomes: await Promise.all(unique.map(async (record): Promise<MappingOutcome> => {
+      outcomes: await Promise.all(pending.map(async (record): Promise<MappingOutcome> => {
+        const checkpoint = before.get(adapter.name);
+        if (
+          checkpoint &&
+          ((checkpoint.nextOffsets.get(record.partition) ?? 0n) >
+            offsetBigInt(record.offset) ||
+            isPickedOffset(checkpoint, record.partition, offsetBigInt(record.offset)))
+        ) {
+          return { ok: true, row: SKIPPED_ROW };
+        }
         try {
-          return { ok: true, row: await mapRecord(record, source) };
+          const row = await mapRecord(record, source);
+          return { ok: true, row: row === undefined ? SKIPPED_ROW : row };
         } catch (error) {
           return { ok: false, record, error };
         }
@@ -222,7 +290,7 @@ export class KafkaLakehouseSink {
       this.latestStatuses = statuses;
       let decision: 'retry' | 'skip';
       try {
-        decision = await this.onPoisonBatch?.({ records: unique, failures: mappingFailures }) ?? 'retry';
+        decision = await this.onPoisonBatch?.({ records: pending, failures: mappingFailures }) ?? 'retry';
       } catch (cause) {
         throw new SinkFanoutError(statuses, { cause });
       }
@@ -230,22 +298,18 @@ export class KafkaLakehouseSink {
         throw new SinkFanoutError(statuses);
       }
       for (const { adapter } of this.sinkList) {
-        rowsBySink.set(adapter.name, unique.map(() => SKIPPED_ROW));
+        rowsBySink.set(adapter.name, pending.map(() => SKIPPED_ROW));
       }
     } else {
       for (const attempt of mappingAttempts) {
-        rowsBySink.set(attempt.sink, attempt.outcomes.map((outcome) => {
-          if (!outcome.ok) {
-            throw new Error('Mapping outcome changed after successful validation');
-          }
-          return outcome.row;
-        }));
+        const successfulOutcomes = attempt.outcomes as readonly Extract<MappingOutcome, { readonly ok: true }>[];
+        rowsBySink.set(attempt.sink, successfulOutcomes.map(({ row }) => row));
       }
     }
 
     const writeBatch = (rows: ReadonlyMap<string, readonly unknown[]>) =>
       Promise.allSettled(this.sinkList.map(({ adapter }) =>
-        adapter.writeBatch(unique, rows.get(adapter.name)!, this.writerEpoch, source)));
+        adapter.writeBatch(pending, rows.get(adapter.name)!, this.writerEpoch, source)));
     const statusesFrom = async (
       attempts: readonly PromiseSettledResult<Awaited<ReturnType<SinkBinding['adapter']['writeBatch']>>>[],
     ): Promise<Map<string, SinkProgress>> => {
@@ -301,14 +365,14 @@ export class KafkaLakehouseSink {
         }));
       let decision: 'retry' | 'skip';
       try {
-        decision = await this.onPoisonBatch?.({ records: unique, failures }) ?? 'retry';
+        decision = await this.onPoisonBatch?.({ records: pending, failures }) ?? 'retry';
       } catch (cause) {
         throw new SinkFanoutError(statuses, { cause });
       }
       if (decision === 'skip') {
         const skippedRows = new Map(this.sinkList.map(({ adapter }) => [
           adapter.name,
-          unique.map(() => SKIPPED_ROW),
+          pending.map(() => SKIPPED_ROW),
         ]));
         attempts = await writeBatch(skippedRows);
         statuses = await statusesFrom(attempts);

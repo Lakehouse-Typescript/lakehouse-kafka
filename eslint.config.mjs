@@ -4,7 +4,7 @@ import { defineConfig } from 'eslint/config';
 import tseslint from 'typescript-eslint';
 
 export default defineConfig(
-  { ignores: ['dist/**'] },
+  { ignores: ['dist/**', 'api-docs/**'] },
   {
     files: ['**/*.{js,mjs,ts}'],
     extends: [eslint.configs.recommended, tseslint.configs.recommended],

@@ -24,6 +24,15 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
+      - name: Generate the API reference
+        if: matrix.node-version == '24.x'
+        run: npm run docs:api
+      - name: Upload the API reference
+        if: matrix.node-version == '24.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-reference
+          path: api-docs
 
   kafka-integration:
     runs-on: ubuntu-latest

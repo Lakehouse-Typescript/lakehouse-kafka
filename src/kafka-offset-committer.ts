@@ -50,8 +50,7 @@ export function createKafkaOffsetCommitter(
 
   const retry = (generation: number) => {
     if (
-      closed || generation !== assignmentGeneration || retryTimer !== undefined ||
-      pending.size === 0
+      closed || generation !== assignmentGeneration || retryTimer !== undefined
     ) {
       return;
     }
@@ -147,15 +146,6 @@ export function createKafkaOffsetCommitter(
       }
       clearAssignment();
       assignment = { topic, partitions: new Set(starts.keys()) };
-      for (const [partition, nextOffset] of starts) {
-        pending.set(offsetKey(topic, partition), {
-          topic,
-          partition,
-          offset: nextOffset.toString(),
-          nextOffset,
-        });
-      }
-      await drain();
     },
 
     revoke() {

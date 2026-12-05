@@ -33,6 +33,17 @@ pass `fetchOffsetBounds: kafkaJsOffsetBounds(admin)` and connect the Admin
 client first. Delta Lake writes one transaction marker per partition in each
 batch, so a longer batch wait also reduces the number of Delta commits.
 
+## Retry table commits
+
+Iceberg and Delta sink adapters retry concurrent table commit conflicts. Set
+`conflictRetries` in the adapter options to choose the number of retries after
+the first attempt; the default is `4`. Each retry reloads the latest table
+state and checks its durable Kafka checkpoint before writing.
+
+The KafkaJS runner retries group offset commits with exponential backoff, from
+250 ms up to 5 seconds. The table checkpoints remain the recovery position if
+Kafka has not accepted a group offset commit before a restart.
+
 ## Keep source settings stable
 
 | Setting | Meaning |
@@ -45,9 +56,20 @@ batch, so a longer batch wait also reduces the number of Delta commits.
 
 After an upgrade, run once with the old `groupId` before changing it.
 Iceberg checkpoints are saved with each table update and in table metadata,
-so removing old table versions keeps source progress. Leave
+so removing old table versions keeps source progress. The copy in table
+metadata counts only while the update that wrote it is still part of the
+branch: after a rollback, or after another branch replaces it, the sink
+resumes from the checkpoint of the snapshot the branch now points to and
+reprocesses the records that are no longer in the table. A running sink
+stops with `TABLE_REPLACED` if its table is dropped and created again under
+the same name; restart it to begin a new stream into the new table. Leave
 `delta.setTransactionRetentionDuration` unset so Delta Lake keeps the markers
 needed to recover partitions with no new records.
+
+For an Iceberg cherry-pick, retain the source snapshot until the destination
+publishes its next Kafka checkpoint. The sink uses the source snapshot to
+recognize already published offsets and replay any gaps. For partial
+promotions, use source snapshots written with exact Kafka offset ranges.
 
 ## Stop the consumer
 

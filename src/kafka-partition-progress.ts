@@ -1,4 +1,4 @@
-import { offsetBigInt } from './checkpoint.js';
+import { offsetBigInt } from './offset-utils.js';
 
 interface CompletedBatchEnd {
   readonly batchSize: number;
@@ -21,6 +21,7 @@ export class KafkaPartitionProgress {
 
   clearAssignment(): void {
     this.starts.clear();
+    this.filteredNextOffsets.clear();
     this.sought.clear();
     this.completedBatchEnds.clear();
   }

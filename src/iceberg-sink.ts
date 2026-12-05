@@ -2,17 +2,20 @@ import { KafkaLakehouseError } from './errors.js';
 import { deduplicateRecordsWithRows } from './batch.js';
 import {
   checkpointFromPersisted,
+  readIcebergCheckpoint,
+} from './iceberg-checkpoint.js';
+import { mergeNextOffsets, offsetBigInt, sortedOffsetObject } from './offset-utils.js';
+import {
+  batchOffsetRanges, isPickedOffset, reconcileOffsetRanges,
+} from './iceberg-offset-ranges.js';
+import {
   deterministicCommitId,
   icebergCheckpointKey,
   icebergTableCheckpointKey,
   legacyIcebergCheckpointKey,
-  mergeNextOffsets,
-  offsetBigInt,
-  readIcebergCheckpoint,
   resolveSource,
-  sortedOffsetObject,
-} from './checkpoint.js';
-import type { PersistedCheckpoint } from './checkpoint.js';
+} from './source-identity.js';
+import type { PersistedCheckpoint } from './iceberg-checkpoint.js';
 import type {
   CommitResult,
   IcebergCatalogLike,
@@ -73,6 +76,7 @@ function persistedFromMetadata(
   const currentKey = icebergCheckpointKey(source);
   let current: PersistedCheckpoint | undefined;
   const branches = branchesAtCurrentHead(metadata, branch);
+  const legacyKey = legacyIcebergCheckpointKey(source);
   try {
     current = readIcebergCheckpoint(
       metadata,
@@ -80,6 +84,7 @@ function persistedFromMetadata(
       currentKey,
       branches.map((name) => icebergTableCheckpointKey(source, name)),
       source.topicIdentity,
+      legacyKey === undefined ? {} : { alternateKey: legacyKey, requireNative: true },
     );
   } catch (error) {
     if (!(error instanceof KafkaLakehouseError) || error.code !== 'CHECKPOINT_EXPIRED') {
@@ -92,7 +97,6 @@ function persistedFromMetadata(
     // the source was migrated. Avoid walking expired history to read it again.
     return current;
   }
-  const legacyKey = legacyIcebergCheckpointKey(source);
   if (legacyKey !== undefined) {
     try {
       const legacy = readIcebergCheckpoint(
@@ -101,6 +105,7 @@ function persistedFromMetadata(
         legacyKey,
         branches.map((name) => `${legacyKey}.branch.${encodeURIComponent(name)}`),
         source.topicIdentity,
+        { alternateKey: currentKey },
       );
       if (legacy) {
         return legacy;
@@ -141,6 +146,7 @@ export class IcebergSinkAdapter {
   private readonly branch: string;
   private readonly conflictRetries: number;
   private readonly identityGuard = new TopicIdentityResetGuard();
+  private tableUuid: string | undefined;
 
   constructor(
     private readonly catalog: IcebergCatalogLike,
@@ -169,6 +175,7 @@ export class IcebergSinkAdapter {
   async checkpoint(source?: ResolvedKafkaSource): Promise<SinkCheckpoint> {
     const resolved = source ?? await this.resolvedSource();
     const { metadata } = await this.catalog.loadTableMetadata(this.identifier);
+    this.pinTable(metadata);
     const persisted = persistedFromMetadata(
       resolved,
       metadata,
@@ -218,16 +225,16 @@ export class IcebergSinkAdapter {
     const epoch = normalizeWriterEpoch(writerEpoch);
     const candidates = makeCandidates(records, inputRows);
     const commitId = deterministicCommitId(resolved, records);
-    let lastConflict: unknown;
     let committedCheckpoint: SinkCheckpoint | undefined;
 
-    for (let attempt = 0; attempt <= this.conflictRetries; attempt += 1) {
+    for (let attempt = 0; ; attempt += 1) {
       committedCheckpoint = undefined;
       let insertedRows = 0;
       try {
         await this.catalog.transaction(
           this.identifier,
           async (transaction: IcebergTransactionLike) => {
+            this.pinTable(transaction.table.metadata);
             const persisted = persistedFromMetadata(
               resolved,
               transaction.table.metadata,
@@ -260,25 +267,36 @@ export class IcebergSinkAdapter {
             if (accepted.length === 0) {
               return;
             }
+            const newCandidates = reset ? accepted : accepted.filter(({ record }) =>
+              !isPickedOffset(previous, record.partition, offsetBigInt(record.offset)));
+            if (newCandidates.length === 0) {
+              return;
+            }
             const nextOffsets = mergeNextOffsets(
               startOffsets,
-              accepted.map(({ record }) => record),
+              newCandidates.map(({ record }) => record),
             );
+            const pendingOffsets = reconcileOffsetRanges(nextOffsets, reset ? [] : persisted?.pendingOffsets ?? []);
             const nextCheckpoint: PersistedCheckpoint = {
               topicIdentity: resolved.topicIdentity,
               nextOffsets: sortedOffsetObject(nextOffsets),
               writerEpoch: epoch.toString(),
               commitId,
+              ...(pendingOffsets.length > 0 && { pendingOffsets }),
             };
-            const acceptedRows = accepted
+            const acceptedRows = newCandidates
               .filter(({ row }) => row !== SKIPPED_ROW)
               .map(({ row }) => row as Record<string, unknown>);
             await transaction.append(
               acceptedRows,
               {
                 ...(this.branch !== 'main' && { branch: this.branch }),
+                ...(acceptedRows.length === 0 && { commitEmpty: true }),
                 snapshotSummary: {
-                  [icebergCheckpointKey(resolved)]: JSON.stringify(nextCheckpoint),
+                  [icebergCheckpointKey(resolved)]: JSON.stringify({
+                    ...nextCheckpoint,
+                    batchOffsets: batchOffsetRanges(newCandidates.map(({ record }) => record)),
+                  }),
                   'kafka.lakehouse-ts.commit-id': commitId,
                   'kafka.lakehouse-ts.writer-epoch': epoch.toString(),
                 },
@@ -292,11 +310,20 @@ export class IcebergSinkAdapter {
           },
           { retries: 0 },
         );
-        const checkpoint = committedCheckpoint ?? await this.checkpoint(resolved);
+        // Older Iceberg clients can silently ignore an empty append.
+        const verifyEmpty = committedCheckpoint !== undefined && insertedRows === 0;
+        const checkpoint = !verifyEmpty && committedCheckpoint
+          ? committedCheckpoint
+          : await this.checkpoint(resolved);
+        if (verifyEmpty && !covers(checkpoint, records)) {
+          throw new KafkaLakehouseError(
+            'SINK_COMMIT_FAILED',
+            'Iceberg did not persist the empty append checkpoint',
+          );
+        }
         return { checkpoint, insertedRows, commitId };
       } catch (error) {
         if (isCommitConflict(error) && attempt < this.conflictRetries) {
-          lastConflict = error;
           continue;
         }
         if (isUnknownCommit(error)) {
@@ -308,11 +335,27 @@ export class IcebergSinkAdapter {
         throw error;
       }
     }
-    throw new KafkaLakehouseError(
-      'COMMIT_CONFLICT',
-      `Iceberg commit did not succeed after ${this.conflictRetries + 1} attempts`,
-      { cause: lastConflict },
-    );
+  }
+
+  /**
+   * Remembers the table UUID this sink first wrote to. A dropped and
+   * recreated table under the same name has a new UUID and none of the rows
+   * the old checkpoint covers, so writing on would skip them silently.
+   */
+  private pinTable(metadata: Parameters<typeof readIcebergCheckpoint>[0]): void {
+    const uuid = metadata['table-uuid'];
+    if (uuid === undefined) {
+      return;
+    }
+    this.tableUuid ??= uuid;
+    if (uuid !== this.tableUuid) {
+      throw new KafkaLakehouseError(
+        'TABLE_REPLACED',
+        `Iceberg table ${[...this.identifier.namespace, this.identifier.name].join('.')} ` +
+          `was replaced (table UUID ${this.tableUuid} is now ${uuid}); ` +
+          'restart the sink to start a new stream into the new table',
+      );
+    }
   }
 
   private hasBranchHistory(metadata: Parameters<typeof readIcebergCheckpoint>[0]): boolean {

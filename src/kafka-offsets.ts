@@ -1,5 +1,5 @@
 import { KafkaLakehouseError } from './errors.js';
-import { offsetBigInt } from './checkpoint.js';
+import { offsetBigInt } from './offset-utils.js';
 import type {
   KafkaOffset,
   OffsetBounds,
@@ -87,12 +87,29 @@ export function validateBounds(
           `but the lowest sink checkpoint is ${committed}`,
       );
     }
-    if (checkHighWatermark && committed > bound.high) {
-      throw new KafkaLakehouseError(
-        'OFFSET_REGRESSION',
-        `Partition ${bound.partition} ends at ${bound.high}, ` +
-          `but the lowest sink checkpoint is ${committed}`,
-      );
+    if (checkHighWatermark) {
+      // The minimum controls replay. A different destination may already
+      // contain offsets from a broker history that has since been truncated.
+      const explicit = initialOffsets?.get(bound.partition);
+      let highest = committed;
+      for (const checkpoint of checkpoints.values()) {
+        const next = checkpoint.nextOffsets.get(bound.partition) ??
+          (explicit === undefined ? undefined : offsetBigInt(explicit));
+        if (next !== undefined && next > highest) {
+          highest = next;
+        }
+        const pickedEnd = checkpoint.pickedOffsets?.get(bound.partition)?.at(-1)?.nextOffset;
+        if (pickedEnd !== undefined && pickedEnd > highest) {
+          highest = pickedEnd;
+        }
+      }
+      if (highest > bound.high) {
+        throw new KafkaLakehouseError(
+          'OFFSET_REGRESSION',
+          `Partition ${bound.partition} ends at ${bound.high}, ` +
+            `but a sink start position is ${highest}`,
+        );
+      }
     }
   }
 }

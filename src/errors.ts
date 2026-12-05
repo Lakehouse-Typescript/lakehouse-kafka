@@ -11,6 +11,7 @@ export type SinkErrorCode =
   | 'DELTA_TRANSACTION_RETENTION'
   | 'OFFSET_RETENTION_GAP'
   | 'SINK_COMMIT_FAILED'
+  | 'TABLE_REPLACED'
   | 'UNINITIALIZED_TABLE';
 
 export class KafkaLakehouseError extends Error {

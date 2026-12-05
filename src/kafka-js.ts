@@ -236,22 +236,16 @@ function groupAssignment(event: unknown, topic: string): number[] {
     Number.isSafeInteger(partition) && partition >= 0);
 }
 
-/** Adapts a KafkaJS consumer lifecycle to the independent sink coordinator. */
-export async function runKafkaJsSink(
-  consumer: KafkaJsConsumerLike,
-  sink: KafkaLakehouseSink,
-  options: KafkaJsRunnerOptions = {},
-): Promise<void> {
-  const managedConsumer = typeof consumer.stop === 'function';
-  if (managedConsumer && !options.signal) {
-    throw new KafkaLakehouseError(
-      'INVALID_ARGUMENT',
-      'KafkaJS consumers require an AbortSignal to control their lifetime',
-    );
-  }
-  if (options.signal?.aborted) {
-    return;
-  }
+interface ResolvedKafkaJsRunnerOptions {
+  readonly initialOffset: 'earliest' | 'latest';
+  readonly maxBatchWaitMs: number;
+  readonly maxBufferedRecords: number;
+  readonly offsetBoundsCheckIntervalMs: number;
+  readonly sourceIdentityCheckIntervalMs: number;
+  readonly partitionsConsumedConcurrently: number;
+}
+
+function resolveRunnerOptions(options: KafkaJsRunnerOptions): ResolvedKafkaJsRunnerOptions {
   const initialOffset = options.initialOffset ??
     (options.fromBeginning === false ? 'latest' : 'earliest');
   const maxBatchWaitMs = options.maxBatchWaitMs ?? 60_000;
@@ -259,6 +253,7 @@ export async function runKafkaJsSink(
   const offsetBoundsCheckIntervalMs = options.offsetBoundsCheckIntervalMs ?? 30_000;
   const sourceIdentityCheckIntervalMs = options.sourceIdentityCheckIntervalMs ?? 0;
   const partitionsConsumedConcurrently = options.partitionsConsumedConcurrently ?? 4;
+
   if (!Number.isSafeInteger(maxBatchWaitMs) || maxBatchWaitMs < 0) {
     throw new KafkaLakehouseError('INVALID_ARGUMENT', 'maxBatchWaitMs must be a non-negative integer');
   }
@@ -289,6 +284,55 @@ export async function runKafkaJsSink(
     }
     offsetBigInt(offset);
   }
+
+  return {
+    initialOffset,
+    maxBatchWaitMs,
+    maxBufferedRecords,
+    offsetBoundsCheckIntervalMs,
+    sourceIdentityCheckIntervalMs,
+    partitionsConsumedConcurrently,
+  };
+}
+
+type CleanupAction = () => void | Promise<void>;
+
+async function collectCleanupErrors(actions: readonly CleanupAction[]): Promise<unknown[]> {
+  const errors: unknown[] = [];
+  for (const action of actions) {
+    try {
+      await action();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  return errors;
+}
+
+/** Adapts a KafkaJS consumer lifecycle to the independent sink coordinator. */
+export async function runKafkaJsSink(
+  consumer: KafkaJsConsumerLike,
+  sink: KafkaLakehouseSink,
+  options: KafkaJsRunnerOptions = {},
+): Promise<void> {
+  const managedConsumer = typeof consumer.stop === 'function';
+  if (managedConsumer && !options.signal) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      'KafkaJS consumers require an AbortSignal to control their lifetime',
+    );
+  }
+  if (options.signal?.aborted) {
+    return;
+  }
+  const {
+    initialOffset,
+    maxBatchWaitMs,
+    maxBufferedRecords,
+    offsetBoundsCheckIntervalMs,
+    sourceIdentityCheckIntervalMs,
+    partitionsConsumedConcurrently,
+  } = resolveRunnerOptions(options);
   let source: ResolvedKafkaSource = await sink.resolveSource();
   if (options.signal?.aborted) {
     return;
@@ -303,7 +347,7 @@ export async function runKafkaJsSink(
   let batchBuffer: ReturnType<typeof createBatchBuffer> | undefined;
   let sourceIdentityCheckedAt = Date.now();
   let sourceRefreshPromise: Promise<boolean> | undefined;
-  let resolveFatalCrash: ((error: unknown) => void) | undefined;
+  let resolveFatalCrash!: (error: unknown) => void;
   const fatalCrash = new Promise<unknown>((resolve) => {
     resolveFatalCrash = resolve;
   });
@@ -335,15 +379,13 @@ export async function runKafkaJsSink(
       readonly checkpoints: ReadonlyMap<string, SinkCheckpoint>;
     } | undefined;
     const getBounds = async (
-      force = false,
-      assignedPartitions?: readonly number[],
+      force: boolean,
+      assignedPartitions: readonly number[],
     ): Promise<readonly OffsetBounds[] | undefined> => {
       if (!options.fetchOffsetBounds) {
         return undefined;
       }
-      const partitionScope = assignedPartitions === undefined
-        ? undefined
-        : new Set(assignedPartitions);
+      const partitionScope = new Set(assignedPartitions);
       const fresh = currentBounds !== undefined &&
         Date.now() - boundsRefreshedAt < offsetBoundsCheckIntervalMs;
       if (!force && fresh) {
@@ -467,14 +509,10 @@ export async function runKafkaJsSink(
         }
         await options.onAssignment?.(partitionProgress.assignmentStarts());
         if (generation === assignmentGeneration) {
-          try {
-            await offsetCommitter.assign(
-              source.topic,
-              partitionProgress.assignmentStarts(),
-            );
-          } catch (error) {
-            await notifyError(error);
-          }
+          await offsetCommitter.assign(
+            source.topic,
+            partitionProgress.assignmentStarts(),
+          );
         }
         return true;
       });
@@ -488,8 +526,9 @@ export async function runKafkaJsSink(
       }
     };
     const eventConsumer = consumer as unknown as KafkaJsEventConsumerLike;
+    const canListen = typeof eventConsumer.on === 'function';
     const groupJoinEvent = eventConsumer.events?.GROUP_JOIN;
-    if (groupJoinEvent && eventConsumer.on) {
+    if (groupJoinEvent && canListen) {
       const onGroupJoin = (event: unknown): Promise<void> => {
         const generation = ++assignmentGeneration;
         assignmentError = undefined;
@@ -533,14 +572,10 @@ export async function runKafkaJsSink(
           }
           await options.onAssignment?.(partitionProgress.assignmentStarts());
           if (generation === assignmentGeneration) {
-            try {
-              await offsetCommitter.assign(
-                source.topic,
-                partitionProgress.assignmentStarts(),
-              );
-            } catch (error) {
-              await notifyError(error);
-            }
+            await offsetCommitter.assign(
+              source.topic,
+              partitionProgress.assignmentStarts(),
+            );
           }
         }).catch((error: unknown) => {
           if (generation !== assignmentGeneration) {
@@ -548,7 +583,7 @@ export async function runKafkaJsSink(
           }
           assignmentError = error;
           if (managedConsumer && isFatalRunnerError(error)) {
-            resolveFatalCrash?.(error);
+            resolveFatalCrash(error);
           }
           return notifyError(error);
         });
@@ -560,7 +595,7 @@ export async function runKafkaJsSink(
         onGroupJoin,
       );
       const rebalancingEvent = eventConsumer.events?.REBALANCING;
-      if (rebalancingEvent && eventConsumer.on) {
+      if (rebalancingEvent && canListen) {
         const onRebalancing = () => {
           assignmentGeneration += 1;
           assignmentError = undefined;
@@ -575,7 +610,7 @@ export async function runKafkaJsSink(
       }
     }
     const endBatchProcessEvent = eventConsumer.events?.END_BATCH_PROCESS;
-    if (endBatchProcessEvent && eventConsumer.on) {
+    if (endBatchProcessEvent && canListen) {
       const onEndBatchProcess = (event: unknown) => {
         const payload = batchProcessPayload(event);
         if (payload?.topic !== source.topic ||
@@ -604,7 +639,7 @@ export async function runKafkaJsSink(
       );
     }
     const crashEvent = eventConsumer.events?.CRASH;
-    if (managedConsumer && crashEvent && eventConsumer.on) {
+    if (managedConsumer && crashEvent && canListen) {
       const onCrash = (event: unknown) => {
         const payload = crashPayload(event);
         if (payload?.restart === false) {
@@ -711,7 +746,7 @@ export async function runKafkaJsSink(
           }
         } catch (error) {
           if (managedConsumer && isFatalRunnerError(error)) {
-            resolveFatalCrash?.(error);
+            resolveFatalCrash(error);
             return;
           }
           await notifyError(error);
@@ -722,6 +757,11 @@ export async function runKafkaJsSink(
     await runPromise;
     if (managedConsumer) {
       await waitForAbortOrFatalCrash(options.signal!, fatalCrash);
+    } else {
+      await assignmentPromise;
+      if (assignmentError !== undefined) {
+        throw assignmentError;
+      }
     }
   } catch (error) {
     hasPrimaryError = true;
@@ -729,44 +769,19 @@ export async function runKafkaJsSink(
     await notifyError(error);
     throw error;
   } finally {
-    const cleanupErrors: unknown[] = [];
-    try {
-      if (managedConsumer) {
-        await consumer.stop?.();
-      }
-    } catch (error) {
-      cleanupErrors.push(error);
+    const cleanupActions: CleanupAction[] = [];
+    if (managedConsumer) {
+      cleanupActions.push(() => consumer.stop?.());
     }
-    try {
-      removeGroupJoinListener?.();
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    try {
-      removeRebalancingListener?.();
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    try {
-      removeBatchProcessListener?.();
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    try {
-      removeCrashListener?.();
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    try {
-      await offsetCommitter.close();
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    try {
-      await consumer.disconnect();
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
+    cleanupActions.push(
+      () => removeGroupJoinListener?.(),
+      () => removeRebalancingListener?.(),
+      () => removeBatchProcessListener?.(),
+      () => removeCrashListener?.(),
+      () => offsetCommitter.close(),
+      () => consumer.disconnect(),
+    );
+    const cleanupErrors = await collectCleanupErrors(cleanupActions);
     if (!hasPrimaryError && cleanupErrors.length > 0) {
       // Preserve cleanup failures when no earlier consumer or sink error exists.
       // eslint-disable-next-line no-unsafe-finally

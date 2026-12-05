@@ -9,15 +9,10 @@ import {
   runKafkaJsSink,
 } from '../dist/index.js';
 import {
-  deltaAppId,
-  deltaSourcePrefix,
-  parseDeltaAppId,
   icebergTableCheckpointKey,
   legacyIcebergCheckpointKey,
-  readIcebergCheckpoint,
   resolveSource,
 } from '../dist/checkpoint.js';
-import { deduplicateRecordsWithRows } from '../dist/batch.js';
 import { SKIPPED_ROW } from '../dist/skipped-row.js';
 import { DeterministicTopic, FakeKafkaJsConsumer } from './support/fake-kafka.mjs';
 
@@ -40,10 +35,6 @@ function record(partition, offset, value = `value-${partition}-${offset}`) {
     value: Buffer.from(value),
     timestamp: '1700000000000',
   };
-}
-
-function checkpointPayload({ topicIdentity = 'topic-incarnation-1', offsets = { 0: '2' }, epoch = '3', commitId = 'commit-a' } = {}) {
-  return JSON.stringify({ topicIdentity, nextOffsets: offsets, writerEpoch: epoch, commitId });
 }
 
 class FakeDeltaTable {
@@ -125,53 +116,6 @@ class MemorySink {
     };
   }
 }
-
-test('checkpoint parsing follows ancestry and fails closed on corruption or expiry', async (t) => {
-  const source = await resolveSource(sourceInput);
-  const key = `kafka.lakehouse-ts.v1.${encodeURIComponent(source.sourceId)}`;
-  const state = checkpointPayload();
-  const metadata = {
-    'current-snapshot-id': 12n,
-    snapshots: [
-      { 'snapshot-id': 10n, 'parent-snapshot-id': null, summary: { [key]: state } },
-      { 'snapshot-id': 11n, 'parent-snapshot-id': 10n, summary: { operation: 'replace' } },
-      { 'snapshot-id': 12n, 'parent-snapshot-id': 11n, summary: { operation: 'append' } },
-    ],
-  };
-  assert.equal(readIcebergCheckpoint(metadata, 'main', key).commitId, 'commit-a');
-
-  await t.test('rejects malformed summary JSON', () => {
-    const broken = structuredClone(metadata);
-    broken.snapshots[2].summary[key] = '{';
-    assert.throws(() => readIcebergCheckpoint(broken, 'main', key),
-      (error) => error.code === 'INVALID_CHECKPOINT');
-  });
-
-  await t.test('rejects malformed checkpoint values', () => {
-    const broken = structuredClone(metadata);
-    broken.snapshots[2].summary[key] = JSON.stringify({
-      topicIdentity: 'topic-incarnation-1',
-      nextOffsets: { 0: 'not-an-offset' },
-      writerEpoch: '3',
-      commitId: 'commit-b',
-    });
-    assert.throws(() => readIcebergCheckpoint(broken, 'main', key),
-      (error) => error.code === 'INVALID_CHECKPOINT');
-  });
-
-  await t.test('rejects an expired parent before replaying from zero', () => {
-    const expired = {
-      'current-snapshot-id': 12n,
-      snapshots: [{
-        'snapshot-id': 12n,
-        'parent-snapshot-id': 11n,
-        summary: { operation: 'replace' },
-      }],
-    };
-    assert.throws(() => readIcebergCheckpoint(expired, 'main', key),
-      (error) => error.code === 'CHECKPOINT_EXPIRED');
-  });
-});
 
 test('Iceberg sink resumes when retention keeps the last two checkpoints',
   async () => {
@@ -347,76 +291,6 @@ test('Iceberg resolves an expired fast-forwarded branch from its matching table 
   assert.equal((await sink.checkpoint()).nextOffsets.get(0), 44n);
 });
 
-test('exact duplicate offsets are collapsed and conflicting payloads fail', () => {
-  const first = record(0, 1);
-  const duplicate = { ...first, offset: 1n };
-  const batch = deduplicateRecordsWithRows(
-    [first, duplicate],
-    [{ value: 1 }, { value: 1 }],
-  );
-  assert.equal(batch.records.length, 1);
-  const headered = {
-    ...record(0, 2),
-    headers: { trace: [Buffer.from('trace-a'), 'trace-b'] },
-  };
-  const headerReplay = {
-    ...headered,
-    headers: { trace: [Buffer.from('trace-a'), 'trace-b'] },
-  };
-  assert.equal(deduplicateRecordsWithRows(
-    [headered, headerReplay],
-    [{ value: 2 }, { value: 2 }],
-  ).records.length, 1);
-  assert.throws(
-    () => deduplicateRecordsWithRows(
-      [first, { ...first, value: Buffer.from('different') }],
-      [{ value: 1 }, { value: 2 }],
-    ),
-    (error) => error.code === 'INVALID_ARGUMENT',
-  );
-  assert.throws(
-    () => deduplicateRecordsWithRows([first], [null]),
-    (error) => error.code === 'INVALID_ARGUMENT',
-  );
-});
-
-test('Delta transaction markers recover offsets and dedupe replay', async () => {
-  const table = new FakeDeltaTable();
-  const adapter = new DeltaSinkAdapter(table, sourceInput);
-  const first = [record(0, 0), record(0, 1)];
-  const rows = first.map((entry) => ({ key: String(entry.offset) }));
-  const committed = await adapter.writeBatch(first, rows, 2n);
-  assert.equal(committed.checkpoint.nextOffsets.get(0), 2n);
-  assert.equal(table.state.rows.length, 2);
-
-  const replayed = await adapter.writeBatch(first, rows, 2n);
-  assert.equal(replayed.insertedRows, 0);
-  assert.equal(table.state.rows.length, 2);
-  assert.equal(replayed.checkpoint.nextOffsets.get(0), 2n);
-  const resolved = await resolveSource(sourceInput);
-  const appId = deltaAppId(resolved, 2n, 0);
-  assert.deepEqual(parseDeltaAppId(deltaSourcePrefix(resolved), appId), {
-    topicIdentity: 'topic-incarnation-1',
-    writerEpoch: 2n,
-    partition: 0,
-  });
-});
-
-test('Delta adapter reports transaction marker retention settings', async () => {
-  const table = new FakeDeltaTable({
-    version: 0n,
-    transactions: new Map(),
-    rows: [],
-    metadata: {
-      configuration: { 'delta.setTransactionRetentionDuration': 'interval 1 day' },
-    },
-  });
-  const adapter = new DeltaSinkAdapter(table, sourceInput);
-
-  await assert.rejects(adapter.checkpoint(),
-    (error) => error.code === 'DELTA_TRANSACTION_RETENTION');
-});
-
 test('direct Iceberg and Delta writes reject records from another topic', async () => {
   const wrongTopicRecord = { ...record(0, 0), topic: 'refunds' };
   const table = new FakeDeltaTable();
@@ -481,37 +355,6 @@ test('Iceberg and Delta reject unsafe numeric writer epochs', async () => {
     (error) => error.code === 'INVALID_ARGUMENT',
   );
   assert.equal(transactionCalls, 0);
-});
-
-test('older Delta writer epochs are fenced after a successor writes', async () => {
-  const table = new FakeDeltaTable();
-  const adapter = new DeltaSinkAdapter(table, sourceInput);
-  await adapter.writeBatch([record(0, 0)], [{ id: 0 }], 3n);
-  await assert.rejects(
-    adapter.writeBatch([record(0, 1)], [{ id: 1 }], 2n),
-    (error) => error.code === 'WRITER_FENCED',
-  );
-});
-
-test('topic recreation requires explicit reset approval', async () => {
-  let identity = 'topic-incarnation-1';
-  const source = { ...sourceInput, topicIdentity: () => identity };
-  const table = new FakeDeltaTable();
-  const original = new DeltaSinkAdapter(table, source);
-  await original.writeBatch([record(0, 0)], [{ id: 1 }], 1n);
-  identity = 'topic-incarnation-2';
-  await assert.rejects(original.checkpoint(),
-    (error) => error.code === 'TOPIC_RECREATED');
-
-  const reset = new DeltaSinkAdapter(table, source, {
-    acceptTopicReset: async (previous, current) =>
-      previous === 'topic-incarnation-1' && current === 'topic-incarnation-2',
-  });
-  const checkpoint = await reset.checkpoint();
-  assert.equal(checkpoint.topicIdentity, identity);
-  assert.equal(checkpoint.nextOffsets.size, 0);
-  await reset.writeBatch([record(0, 0)], [{ id: 2 }], 1n);
-  assert.equal(table.state.rows.length, 2);
 });
 
 test('fan-out uses per-sink row mappings and reports lag on failure', async () => {

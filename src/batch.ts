@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { KafkaLakehouseError } from './errors.js';
-import { offsetBigInt, offsetPartition } from './checkpoint.js';
+import { offsetBigInt, offsetPartition } from './offset-utils.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import type { KafkaRecord } from './types.js';
 

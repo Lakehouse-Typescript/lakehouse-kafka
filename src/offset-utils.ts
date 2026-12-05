@@ -1,0 +1,82 @@
+import { KafkaLakehouseError } from './errors.js';
+import type { SinkCheckpoint } from './types.js';
+
+export function offsetBigInt(value: string | number | bigint): bigint {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      `Kafka offset must be a safe integer when provided as a number: ${String(value)}`,
+    );
+  }
+  try {
+    if (typeof value !== 'bigint' && typeof value !== 'number' &&
+      (typeof value !== 'string' || !/^\d+$/u.test(value))) {
+      throw new Error('expected a decimal integer');
+    }
+    const offset = BigInt(value);
+    if (offset < 0n) {
+      throw new Error('negative');
+    }
+    return offset;
+  } catch (cause) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      `Kafka offset must be a non-negative integer: ${String(value)}`,
+      { cause },
+    );
+  }
+}
+
+export function offsetPartition(value: number): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      `Kafka partition must be a non-negative integer: ${value}`,
+    );
+  }
+}
+
+export function mergeNextOffsets(
+  current: ReadonlyMap<number, bigint>,
+  records: readonly { readonly partition: number; readonly offset: string | number | bigint }[],
+): Map<number, bigint> {
+  const next = new Map(current);
+  for (const record of records) {
+    offsetPartition(record.partition);
+    const offset = offsetBigInt(record.offset) + 1n;
+    if (offset > (next.get(record.partition) ?? 0n)) {
+      next.set(record.partition, offset);
+    }
+  }
+  return next;
+}
+
+export function recordsAfterCheckpoint<T extends {
+  readonly partition: number;
+  readonly offset: string | number | bigint;
+}>(
+  records: readonly T[],
+  offsets: ReadonlyMap<number, bigint>,
+): T[] {
+  return records.filter((record) => {
+    offsetPartition(record.partition);
+    return offsetBigInt(record.offset) >= (offsets.get(record.partition) ?? 0n);
+  });
+}
+
+export function sortedOffsetObject(offsets: ReadonlyMap<number, bigint>): Record<string, string> {
+  return Object.fromEntries(
+    [...offsets].sort(([left], [right]) => left - right)
+      .map(([partition, offset]) => [String(partition), offset.toString()]),
+  );
+}
+
+export function lowestNextOffset(checkpoints: readonly SinkCheckpoint[], partition: number): bigint {
+  if (checkpoints.length === 0) {
+    return 0n;
+  }
+  return checkpoints.reduce((minimum, checkpoint) => {
+    const next = checkpoint.nextOffsets.get(partition) ?? 0n;
+    return next < minimum ? next : minimum;
+  }, checkpoints[0]!.nextOffsets.get(partition) ?? 0n);
+}

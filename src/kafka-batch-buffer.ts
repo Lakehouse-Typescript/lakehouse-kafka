@@ -1,5 +1,5 @@
 import { KafkaLakehouseError } from './errors.js';
-import { offsetBigInt } from './checkpoint.js';
+import { offsetBigInt } from './offset-utils.js';
 import { SinkFanoutError, type KafkaLakehouseSink, type FanoutResult } from './coordinator.js';
 import { updateCheckpoints } from './kafka-offsets.js';
 import type { KafkaJsEachBatchLike } from './kafka-js.js';
