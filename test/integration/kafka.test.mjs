@@ -11,16 +11,28 @@ const brokers = process.env.KAFKA_BROKERS?.split(',').map((value) => value.trim(
 
 async function waitForGroupOffsets(admin, groupId, topic, targets) {
   const deadline = Date.now() + 30_000;
+  let lastRetriableError;
   while (Date.now() < deadline) {
-    const topics = await admin.fetchOffsets({ groupId, topics: [topic] });
-    const partitions = topics.find((entry) => entry.topic === topic)?.partitions ?? [];
-    if (partitions.length === targets.size && partitions.every(({ partition, offset }) =>
-      targets.has(partition) && offset !== '-1' && BigInt(offset) >= targets.get(partition))) {
-      return partitions;
+    try {
+      const topics = await admin.fetchOffsets({ groupId, topics: [topic] });
+      const partitions = topics.find((entry) => entry.topic === topic)?.partitions ?? [];
+      if (partitions.length === targets.size && partitions.every(({ partition, offset }) =>
+        targets.has(partition) && offset !== '-1' && BigInt(offset) >= targets.get(partition))) {
+        return partitions;
+      }
+    } catch (error) {
+      if (typeof error !== 'object' || error === null ||
+        !('retriable' in error) || error.retriable !== true) {
+        throw error;
+      }
+      lastRetriableError = error;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`Kafka group ${groupId} did not commit all offsets for ${topic}`);
+  throw new Error(
+    `Kafka group ${groupId} did not commit all offsets for ${topic}`,
+    { cause: lastRetriableError },
+  );
 }
 
 test('KafkaJS runner writes records and commits matching lakehouse and group offsets', {
