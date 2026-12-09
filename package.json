@@ -15,6 +15,14 @@
     "typescript",
     "javascript"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/lakehouse-kafka.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/lakehouse-kafka#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/lakehouse-kafka/issues"
+  },
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
@@ -46,8 +54,8 @@
     "test:integration:kafka": "npm run build && node --test test/integration/kafka.test.mjs"
   },
   "peerDependencies": {
-    "delta-typescript": ">=0.1.0 <0.3.0",
-    "iceberg-typescript": ">=0.2.0 <0.3.0",
+    "delta-typescript": ">=0.1.0 <0.4.0",
+    "iceberg-typescript": ">=0.2.0 <0.8.0",
     "kafkajs": ">=2.2.4 <3"
   },
   "peerDependenciesMeta": {
