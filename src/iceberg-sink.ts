@@ -1,5 +1,9 @@
 import { KafkaLakehouseError } from './errors.js';
-import { deduplicateRecordsWithRows } from './batch.js';
+import {
+  assertRecordsMatchTopic,
+  candidatesAfterCheckpoint,
+  deduplicateCandidates,
+} from './batch.js';
 import {
   checkpointFromPersisted,
   readIcebergCheckpoint,
@@ -24,29 +28,21 @@ import type {
   KafkaRecord,
   ResolvedKafkaSource,
   SinkCheckpoint,
-  SourceCheckpointOptions,
 } from './types.js';
-import { isCommitConflict, normalizeWriterEpoch, TopicIdentityResetGuard } from './sink-utils.js';
+import {
+  isCommitConflict,
+  normalizeWriterEpoch,
+  resolveSinkAdapterSettings,
+  assertSinkCheckpointInitialized,
+  type SinkAdapterOptions,
+  topicResetCheckpoint,
+  TopicIdentityResetGuard,
+  writerEpochError,
+} from './sink-utils.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 
-export interface IcebergSinkOptions extends SourceCheckpointOptions {
+export interface IcebergSinkOptions extends SinkAdapterOptions {
   readonly branch?: string;
-  readonly conflictRetries?: number;
-  readonly initialization?: 'empty-table' | 'allow-existing';
-  readonly name?: string;
-}
-
-interface Candidate<Row extends Record<string, unknown>> {
-  readonly record: KafkaRecord;
-  readonly row: Row | typeof SKIPPED_ROW;
-}
-
-function makeCandidates<Row extends Record<string, unknown>>(
-  records: readonly KafkaRecord[],
-  rows: readonly unknown[],
-): Candidate<Row>[] {
-  const batch = deduplicateRecordsWithRows<Row>(records, rows);
-  return batch.records.map((record, index) => ({ record, row: batch.rows[index]! }));
 }
 
 function branchesAtCurrentHead(
@@ -154,18 +150,10 @@ export class IcebergSinkAdapter {
     private readonly source: Parameters<typeof resolveSource>[0],
     private readonly options: IcebergSinkOptions = {},
   ) {
-    this.name = options.name ?? 'iceberg';
-    if (this.name.trim().length === 0) {
-      throw new KafkaLakehouseError('INVALID_ARGUMENT', 'Sink name must not be empty');
-    }
+    const settings = resolveSinkAdapterSettings(options, 'iceberg');
+    this.name = settings.name;
     this.branch = options.branch ?? 'main';
-    this.conflictRetries = options.conflictRetries ?? 4;
-    if (!Number.isSafeInteger(this.conflictRetries) || this.conflictRetries < 0) {
-      throw new KafkaLakehouseError(
-        'INVALID_ARGUMENT',
-        'conflictRetries must be a non-negative integer',
-      );
-    }
+    this.conflictRetries = settings.conflictRetries;
   }
 
   async resolvedSource(): Promise<ResolvedKafkaSource> {
@@ -175,37 +163,40 @@ export class IcebergSinkAdapter {
   async checkpoint(source?: ResolvedKafkaSource): Promise<SinkCheckpoint> {
     const resolved = source ?? await this.resolvedSource();
     const { metadata } = await this.catalog.loadTableMetadata(this.identifier);
+    const { checkpoint, reset } = await this.checkpointStateForMetadata(resolved, metadata);
+    return reset
+      ? topicResetCheckpoint(this.name, resolved.topicIdentity, checkpoint.writerEpoch)
+      : checkpoint;
+  }
+
+  private async checkpointStateForMetadata(
+    source: ResolvedKafkaSource,
+    metadata: Parameters<typeof readIcebergCheckpoint>[0],
+  ): Promise<{
+    readonly persisted: PersistedCheckpoint | undefined;
+    readonly checkpoint: SinkCheckpoint;
+    readonly reset: boolean;
+  }> {
     this.pinTable(metadata);
     const persisted = persistedFromMetadata(
-      resolved,
+      source,
       metadata,
       this.branch,
       this.options.initialization === 'allow-existing',
     );
-    if (!persisted && this.hasBranchHistory(metadata) &&
-      this.options.initialization !== 'allow-existing') {
-      throw new KafkaLakehouseError(
-        'UNINITIALIZED_TABLE',
-        'The Iceberg branch already has snapshots but no Kafka checkpoint; ' +
-          'set initialization to allow-existing to start a new source at the configured initial Kafka position',
-      );
-    }
+    assertSinkCheckpointInitialized(
+      persisted !== undefined,
+      this.hasBranchHistory(metadata),
+      this.options.initialization,
+      'Iceberg branch already has snapshots',
+    );
     const checkpoint = checkpointFromPersisted(this.name, persisted);
     const reset = await this.identityGuard.check(
       checkpoint,
-      resolved.topicIdentity,
+      source.topicIdentity,
       this.options.acceptTopicReset,
     );
-    if (!reset) {
-      return checkpoint;
-    }
-    return {
-      sink: this.name,
-      topicIdentity: resolved.topicIdentity,
-      nextOffsets: new Map(),
-      writerEpoch: checkpoint.writerEpoch,
-      initialized: true,
-    };
+    return { persisted, checkpoint, reset };
   }
 
   async writeBatch(
@@ -215,15 +206,9 @@ export class IcebergSinkAdapter {
     source?: ResolvedKafkaSource,
   ): Promise<CommitResult> {
     const resolved = source ?? await this.resolvedSource();
-    const mismatchedTopic = records.find(({ topic }) => topic !== resolved.topic);
-    if (mismatchedTopic) {
-      throw new KafkaLakehouseError(
-        'INVALID_ARGUMENT',
-        `Record topic ${mismatchedTopic.topic} does not match source topic ${resolved.topic}`,
-      );
-    }
+    assertRecordsMatchTopic(records, resolved.topic);
     const epoch = normalizeWriterEpoch(writerEpoch);
-    const candidates = makeCandidates(records, inputRows);
+    const candidates = deduplicateCandidates(records, inputRows);
     const commitId = deterministicCommitId(resolved, records);
     let committedCheckpoint: SinkCheckpoint | undefined;
 
@@ -234,36 +219,16 @@ export class IcebergSinkAdapter {
         await this.catalog.transaction(
           this.identifier,
           async (transaction: IcebergTransactionLike) => {
-            this.pinTable(transaction.table.metadata);
-            const persisted = persistedFromMetadata(
+            const { persisted, checkpoint: previous, reset } = await this.checkpointStateForMetadata(
               resolved,
               transaction.table.metadata,
-              this.branch,
-              this.options.initialization === 'allow-existing',
             );
-            if (!persisted && this.hasBranchHistory(transaction.table.metadata) &&
-              this.options.initialization !== 'allow-existing') {
-              throw new KafkaLakehouseError(
-                'UNINITIALIZED_TABLE',
-                'The Iceberg branch already has snapshots but no Kafka checkpoint; ' +
-                  'set initialization to allow-existing to start a new source at the configured initial Kafka position',
-              );
-            }
-            const previous = checkpointFromPersisted(this.name, persisted);
-            const reset = await this.identityGuard.check(
-              previous,
-              resolved.topicIdentity,
-              this.options.acceptTopicReset,
-            );
-            if (previous.writerEpoch > epoch) {
-              throw new KafkaLakehouseError(
-                'WRITER_FENCED',
-                `Writer epoch ${epoch} is fenced by epoch ${previous.writerEpoch}`,
-              );
+            const fenceError = writerEpochError(epoch, previous.writerEpoch);
+            if (fenceError) {
+              throw fenceError;
             }
             const startOffsets = reset ? new Map<number, bigint>() : previous.nextOffsets;
-            const accepted = candidates.filter(({ record }) =>
-              offsetBigInt(record.offset) >= (startOffsets.get(record.partition) ?? 0n));
+            const accepted = candidatesAfterCheckpoint(candidates, startOffsets);
             if (accepted.length === 0) {
               return;
             }

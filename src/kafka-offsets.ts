@@ -1,5 +1,5 @@
 import { KafkaLakehouseError } from './errors.js';
-import { offsetBigInt } from './offset-utils.js';
+import { lowestNextOffset, offsetBigInt } from './offset-utils.js';
 import type {
   KafkaOffset,
   OffsetBounds,
@@ -12,14 +12,7 @@ export function minimumCheckpoint(
   partition: number,
   initialOffset = 0n,
 ): bigint {
-  let minimum: bigint | undefined;
-  for (const checkpoint of checkpoints.values()) {
-    const next = checkpoint.nextOffsets.get(partition) ?? initialOffset;
-    if (minimum === undefined || next < minimum) {
-      minimum = next;
-    }
-  }
-  return minimum ?? initialOffset;
+  return lowestNextOffset(checkpoints.values(), partition, initialOffset);
 }
 
 export function sourceIdentityKey(source: ResolvedKafkaSource): string {

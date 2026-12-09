@@ -1,6 +1,68 @@
 import { checkTopicIdentity } from './source-identity.js';
 import { KafkaLakehouseError } from './errors.js';
-import type { SinkCheckpoint, TopicResetApproval } from './types.js';
+import type {
+  SinkCheckpoint,
+  SourceCheckpointOptions,
+  TopicResetApproval,
+} from './types.js';
+
+export interface SinkAdapterOptions extends SourceCheckpointOptions {
+  readonly conflictRetries?: number;
+  readonly initialization?: 'empty-table' | 'allow-existing';
+  readonly name?: string;
+}
+
+export interface SinkAdapterSettings {
+  readonly name: string;
+  readonly conflictRetries: number;
+}
+
+export function resolveSinkAdapterSettings(
+  options: Pick<SinkAdapterOptions, 'name' | 'conflictRetries'>,
+  defaultName: string,
+): SinkAdapterSettings {
+  const name = options.name ?? defaultName;
+  if (name.trim().length === 0) {
+    throw new KafkaLakehouseError('INVALID_ARGUMENT', 'Sink name must not be empty');
+  }
+  const conflictRetries = options.conflictRetries ?? 4;
+  if (!Number.isSafeInteger(conflictRetries) || conflictRetries < 0) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      'conflictRetries must be a non-negative integer',
+    );
+  }
+  return { name, conflictRetries };
+}
+
+export function topicResetCheckpoint(
+  sink: string,
+  topicIdentity: string,
+  writerEpoch: bigint,
+): SinkCheckpoint {
+  return {
+    sink,
+    topicIdentity,
+    nextOffsets: new Map(),
+    writerEpoch,
+    initialized: true,
+  };
+}
+
+export function assertSinkCheckpointInitialized(
+  initialized: boolean,
+  hasHistory: boolean,
+  initialization: SinkAdapterOptions['initialization'],
+  historyDescription: string,
+): void {
+  if (!initialized && hasHistory && initialization !== 'allow-existing') {
+    throw new KafkaLakehouseError(
+      'UNINITIALIZED_TABLE',
+      `The ${historyDescription} but no Kafka checkpoint; ` +
+        'set initialization to allow-existing to start a new source at the configured initial Kafka position',
+    );
+  }
+}
 
 export function normalizeWriterEpoch(value: number | bigint): bigint {
   if (typeof value === 'number' && !Number.isSafeInteger(value)) {
@@ -14,6 +76,19 @@ export function normalizeWriterEpoch(value: number | bigint): bigint {
     throw new KafkaLakehouseError('INVALID_ARGUMENT', 'writerEpoch must be non-negative');
   }
   return epoch;
+}
+
+export function writerEpochError(
+  requestedEpoch: bigint,
+  latestEpoch: bigint,
+): KafkaLakehouseError | undefined {
+  if (latestEpoch <= requestedEpoch) {
+    return undefined;
+  }
+  return new KafkaLakehouseError(
+    'WRITER_FENCED',
+    `Writer epoch ${requestedEpoch} is fenced by epoch ${latestEpoch}`,
+  );
 }
 
 export function isCommitConflict(error: unknown): boolean {

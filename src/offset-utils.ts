@@ -71,12 +71,17 @@ export function sortedOffsetObject(offsets: ReadonlyMap<number, bigint>): Record
   );
 }
 
-export function lowestNextOffset(checkpoints: readonly SinkCheckpoint[], partition: number): bigint {
-  if (checkpoints.length === 0) {
-    return 0n;
+export function lowestNextOffset(
+  checkpoints: Iterable<SinkCheckpoint>,
+  partition: number,
+  missingOffset = 0n,
+): bigint {
+  let minimum: bigint | undefined;
+  for (const checkpoint of checkpoints) {
+    const next = checkpoint.nextOffsets.get(partition) ?? missingOffset;
+    if (minimum === undefined || next < minimum) {
+      minimum = next;
+    }
   }
-  return checkpoints.reduce((minimum, checkpoint) => {
-    const next = checkpoint.nextOffsets.get(partition) ?? 0n;
-    return next < minimum ? next : minimum;
-  }, checkpoints[0]!.nextOffsets.get(partition) ?? 0n);
+  return minimum ?? missingOffset;
 }

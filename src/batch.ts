@@ -6,24 +6,7 @@ import type { KafkaRecord } from './types.js';
 
 /** Drops exact duplicate deliveries and rejects conflicting records at one offset. */
 export function deduplicateBatch(records: readonly KafkaRecord[]): KafkaRecord[] {
-  const unique = new Map<string, KafkaRecord>();
-  for (const record of records) {
-    offsetPartition(record.partition);
-    const offset = offsetBigInt(record.offset);
-    const key = `${record.topic}\u0000${record.partition}\u0000${offset}`;
-    const previous = unique.get(key);
-    if (previous && !sameRecord(previous, record)) {
-      throw new KafkaLakehouseError(
-        'INVALID_ARGUMENT',
-        `Kafka batch contains conflicting records at ${record.topic}/` +
-          `${record.partition}/${offset}`,
-      );
-    }
-    if (!previous) {
-      unique.set(key, record);
-    }
-  }
-  return [...unique.values()];
+  return deduplicateEntries(records, () => undefined, () => true).records;
 }
 
 export function deduplicateRecordsWithRows<Row extends Record<string, unknown>>(
@@ -36,36 +19,83 @@ export function deduplicateRecordsWithRows<Row extends Record<string, unknown>>(
       'The row mapper must return one row for every Kafka record',
     );
   }
-  const unique = new Map<string, { record: KafkaRecord; row: Row | typeof SKIPPED_ROW }>();
-  for (let index = 0; index < records.length; index += 1) {
-    const record = records[index]!;
-    const inputRow = rows[index];
-    if (inputRow !== SKIPPED_ROW &&
-      (typeof inputRow !== 'object' || inputRow === null || Array.isArray(inputRow))) {
+  const entries = deduplicateEntries(records, (index) => {
+    const row = rows[index];
+    if (row !== SKIPPED_ROW &&
+      (typeof row !== 'object' || row === null || Array.isArray(row))) {
       throw new KafkaLakehouseError(
         'INVALID_ARGUMENT',
         `The row mapper must return an object for Kafka record ${index}`,
       );
     }
-    const row = inputRow as Row | typeof SKIPPED_ROW;
+    return row as Row | typeof SKIPPED_ROW;
+  }, isDeepStrictEqual);
+  return { records: entries.records, rows: entries.values };
+}
+
+export interface DeduplicatedCandidate<Row extends Record<string, unknown>> {
+  readonly record: KafkaRecord;
+  readonly row: Row | typeof SKIPPED_ROW;
+}
+
+export function deduplicateCandidates<Row extends Record<string, unknown>>(
+  records: readonly KafkaRecord[],
+  rows: readonly unknown[],
+): DeduplicatedCandidate<Row>[] {
+  const batch = deduplicateRecordsWithRows<Row>(records, rows);
+  return batch.records.map((record, index) => ({ record, row: batch.rows[index]! }));
+}
+
+export function candidatesAfterCheckpoint<Row extends Record<string, unknown>>(
+  candidates: readonly DeduplicatedCandidate<Row>[],
+  nextOffsets: ReadonlyMap<number, bigint>,
+): DeduplicatedCandidate<Row>[] {
+  return candidates.filter(({ record }) =>
+    offsetBigInt(record.offset) >= (nextOffsets.get(record.partition) ?? 0n));
+}
+
+export function assertRecordsMatchTopic(records: readonly KafkaRecord[], topic: string): void {
+  const mismatchedTopic = records.find((record) => record.topic !== topic);
+  if (mismatchedTopic) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      `Record topic ${mismatchedTopic.topic} does not match source topic ${topic}`,
+    );
+  }
+}
+
+function deduplicateEntries<Value>(
+  records: readonly KafkaRecord[],
+  valueAt: (index: number) => Value,
+  sameValue: (left: Value, right: Value) => boolean,
+): { readonly records: KafkaRecord[]; readonly values: Value[] } {
+  const unique = new Map<string, number>();
+  const uniqueRecords: KafkaRecord[] = [];
+  const uniqueValues: Value[] = [];
+  for (let index = 0; index < records.length; index += 1) {
+    const record = records[index]!;
+    const value = valueAt(index);
     offsetPartition(record.partition);
     const offset = offsetBigInt(record.offset);
     const key = `${record.topic}\u0000${record.partition}\u0000${offset}`;
-    const previous = unique.get(key);
-    if (previous && (!sameRecord(previous.record, record) ||
-      !isDeepStrictEqual(previous.row, row))) {
+    const previousIndex = unique.get(key);
+    if (previousIndex !== undefined && (
+      !sameRecord(uniqueRecords[previousIndex]!, record) ||
+      !sameValue(uniqueValues[previousIndex]!, value)
+    )) {
       throw new KafkaLakehouseError(
         'INVALID_ARGUMENT',
         `Kafka batch contains conflicting records at ${record.topic}/` +
           `${record.partition}/${offset}`,
       );
     }
-    if (!previous) {
-      unique.set(key, { record, row });
+    if (previousIndex === undefined) {
+      unique.set(key, uniqueRecords.length);
+      uniqueRecords.push(record);
+      uniqueValues.push(value);
     }
   }
-  const values = [...unique.values()];
-  return { records: values.map(({ record }) => record), rows: values.map(({ row }) => row) };
+  return { records: uniqueRecords, values: uniqueValues };
 }
 
 function sameRecord(left: KafkaRecord, right: KafkaRecord): boolean {
