@@ -70,7 +70,7 @@ jobs:
           git clone --depth 1 https://github.com/Lakehouse-Typescript/iceberg-typescript.git ../iceberg-typescript
           git clone --depth 1 https://github.com/Lakehouse-Typescript/iceberg-sql.git ../iceberg-sql
           git clone --depth 1 https://github.com/Lakehouse-Typescript/iceberg-catalog.git ../iceberg-catalog
-          git clone --depth 1 https://github.com/Lakehouse-Typescript/delta-lake-ts.git ../delta-lake-ts
+          git clone --depth 1 https://github.com/Lakehouse-Typescript/delta-lake.git ../delta-lake-ts
       - run: npm ci
       - run: npm ci --prefix ../iceberg-typescript
       - run: npm run build --prefix ../iceberg-typescript
