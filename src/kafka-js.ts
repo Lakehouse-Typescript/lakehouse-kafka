@@ -150,18 +150,7 @@ function waitForAbortOrFatalCrash(
   });
 }
 
-function crashPayload(event: unknown): { readonly error?: unknown; readonly restart?: unknown } | undefined {
-  if (typeof event !== 'object' || event === null || !('payload' in event)) {
-    return undefined;
-  }
-  const payload = event.payload;
-  if (typeof payload !== 'object' || payload === null) {
-    return undefined;
-  }
-  return payload as { readonly error?: unknown; readonly restart?: unknown };
-}
-
-function batchProcessPayload(event: unknown): Record<string, unknown> | undefined {
+function eventPayload(event: unknown): Record<string, unknown> | undefined {
   if (typeof event !== 'object' || event === null || !('payload' in event)) {
     return undefined;
   }
@@ -169,6 +158,14 @@ function batchProcessPayload(event: unknown): Record<string, unknown> | undefine
   return typeof payload === 'object' && payload !== null
     ? payload as Record<string, unknown>
     : undefined;
+}
+
+function crashPayload(event: unknown): { readonly error?: unknown; readonly restart?: unknown } | undefined {
+  return eventPayload(event) as { readonly error?: unknown; readonly restart?: unknown } | undefined;
+}
+
+function batchProcessPayload(event: unknown): Record<string, unknown> | undefined {
+  return eventPayload(event);
 }
 
 function recordsFromBatch(batch: KafkaJsBatchLike): KafkaRecord[] {
@@ -220,10 +217,8 @@ function groupAssignment(event: unknown, topic: string): number[] {
   if (typeof event !== 'object' || event === null) {
     return [];
   }
-  const envelope = event as { payload?: unknown; memberAssignment?: unknown };
-  const payload = typeof envelope.payload === 'object' && envelope.payload !== null
-    ? envelope.payload as { memberAssignment?: unknown }
-    : envelope;
+  const envelope = event as Record<string, unknown>;
+  const payload = eventPayload(event) ?? envelope;
   const assignment = payload.memberAssignment;
   if (!assignment || typeof assignment !== 'object' || Array.isArray(assignment)) {
     return [];
@@ -437,6 +432,31 @@ export async function runKafkaJsSink(
         throw error;
       }
     };
+    const assignPartitions = async (
+      partitions: Iterable<number>,
+      checkpoints: ReadonlyMap<string, SinkCheckpoint>,
+      bounds: readonly OffsetBounds[] | undefined,
+      generation: number,
+    ): Promise<void> => {
+      for (const partition of partitions) {
+        const safeStart = startOffset(
+          checkpoints,
+          partition,
+          initialOffset,
+          bounds,
+          options.initialOffsets?.get(partition),
+        );
+        partitionProgress.assign(partition, safeStart);
+        consumer.seek({ topic: source.topic, partition, offset: safeStart.toString() });
+      }
+      await options.onAssignment?.(partitionProgress.assignmentStarts());
+      if (generation === assignmentGeneration) {
+        await offsetCommitter.assign(
+          source.topic,
+          partitionProgress.assignmentStarts(),
+        );
+      }
+    };
     batchBuffer = createBatchBuffer({
       sink,
       source: () => source,
@@ -496,24 +516,7 @@ export async function runKafkaJsSink(
           return true;
         }
         partitionProgress.clearAssignment();
-        for (const partition of assigned) {
-          const safeStart = startOffset(
-            currentCheckpoints,
-            partition,
-            initialOffset,
-            bounds,
-            options.initialOffsets?.get(partition),
-          );
-          partitionProgress.assign(partition, safeStart);
-          consumer.seek({ topic: source.topic, partition, offset: safeStart.toString() });
-        }
-        await options.onAssignment?.(partitionProgress.assignmentStarts());
-        if (generation === assignmentGeneration) {
-          await offsetCommitter.assign(
-            source.topic,
-            partitionProgress.assignmentStarts(),
-          );
-        }
+        await assignPartitions(assigned, currentCheckpoints, bounds, generation);
         return true;
       });
       sourceRefreshPromise = request;
@@ -555,28 +558,7 @@ export async function runKafkaJsSink(
           if (generation !== assignmentGeneration) {
             return;
           }
-          for (const partition of assignedPartitions) {
-            const safeStart = startOffset(
-              checkpoints,
-              partition,
-              initialOffset,
-              bounds,
-              options.initialOffsets?.get(partition),
-            );
-            partitionProgress.assign(partition, safeStart);
-            consumer.seek({
-              topic: source.topic,
-              partition,
-              offset: safeStart.toString(),
-            });
-          }
-          await options.onAssignment?.(partitionProgress.assignmentStarts());
-          if (generation === assignmentGeneration) {
-            await offsetCommitter.assign(
-              source.topic,
-              partitionProgress.assignmentStarts(),
-            );
-          }
+          await assignPartitions(assignedPartitions, checkpoints, bounds, generation);
         }).catch((error: unknown) => {
           if (generation !== assignmentGeneration) {
             return;
@@ -674,6 +656,8 @@ export async function runKafkaJsSink(
             return;
           }
           const batchSourceKey = sourceIdentityKey(source);
+          const isBatchCurrent = () => isRunning() && !isStale() &&
+            sourceIdentityKey(source) === batchSourceKey;
           if (batch.topic !== source.topic) {
             throw new KafkaLakehouseError(
               'INVALID_ARGUMENT',
@@ -681,7 +665,7 @@ export async function runKafkaJsSink(
             );
           }
           const bounds = await getBounds(false, [batch.partition]);
-          if (!isRunning() || isStale() || sourceIdentityKey(source) !== batchSourceKey) {
+          if (!isBatchCurrent()) {
             return;
           }
           const partitionHasCheckpoint = hasPartitionCheckpoint(currentCheckpoints, batch.partition);
@@ -696,18 +680,24 @@ export async function runKafkaJsSink(
           const safeStart = partitionHasCheckpoint
             ? minimumCheckpoint(currentCheckpoints, batch.partition, assignedStart)
             : assignedStart;
+          const seekToSafeStart = (): boolean => {
+            if (partitionProgress.hasSought(batch.partition, safeStart)) {
+              return false;
+            }
+            partitionProgress.markSought(batch.partition, safeStart);
+            consumer.seek({
+              topic: batch.topic,
+              partition: batch.partition,
+              offset: safeStart.toString(),
+            });
+            return true;
+          };
           const firstOffset = offsetBigInt(batch.messages[0]!.offset);
           const fetchedOffset = batch.fetchedOffset === undefined
             ? firstOffset
             : offsetBigInt(batch.fetchedOffset);
           if (!partitionHasCheckpoint && initialOffset === 'latest' && fetchedOffset < safeStart) {
-            if (!partitionProgress.hasSought(batch.partition, safeStart)) {
-              partitionProgress.markSought(batch.partition, safeStart);
-              consumer.seek({
-                topic: batch.topic,
-                partition: batch.partition,
-                offset: safeStart.toString(),
-              });
+            if (seekToSafeStart()) {
               return;
             }
             throw new KafkaLakehouseError(
@@ -717,17 +707,10 @@ export async function runKafkaJsSink(
             );
           }
           const filteredNext = partitionProgress.filteredNext(batch.partition, safeStart)!;
-          if (fetchedOffset > safeStart && fetchedOffset > filteredNext &&
-            !partitionProgress.hasSought(batch.partition, safeStart)) {
-            partitionProgress.markSought(batch.partition, safeStart);
-            consumer.seek({
-              topic: batch.topic,
-              partition: batch.partition,
-              offset: safeStart.toString(),
-            });
-            return;
-          }
           if (fetchedOffset > safeStart && fetchedOffset > filteredNext) {
+            if (seekToSafeStart()) {
+              return;
+            }
             throw new KafkaLakehouseError(
               'BROKER_OFFSET_AHEAD',
               `KafkaJS still fetches partition ${batch.partition} from ${fetchedOffset} ` +
@@ -735,11 +718,11 @@ export async function runKafkaJsSink(
             );
           }
           await payload.heartbeat();
-          if (!isRunning() || isStale() || sourceIdentityKey(source) !== batchSourceKey) {
+          if (!isBatchCurrent()) {
             return;
           }
           await batchBuffer!.enqueue({ payload, records: recordsFromBatch(batch) });
-          if (isRunning() && !isStale() && sourceIdentityKey(source) === batchSourceKey) {
+          if (isBatchCurrent()) {
             const durableNext = minimumCheckpoint(currentCheckpoints, batch.partition, safeStart);
             partitionProgress.advanceFilteredNext(batch.partition, durableNext);
             partitionProgress.recordCompletedBatch(batch.partition, batch.messages.length, durableNext);
