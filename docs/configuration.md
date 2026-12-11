@@ -17,7 +17,7 @@ written, and how a pipeline resumes after a restart.
 | --- | --- |
 | `initialOffset` | New partitions start at the earliest record Kafka still keeps. Use `latest` to start at the current end, and pass `fetchOffsetBounds`. |
 | `initialOffsets` | Set the exact starting offset for selected partitions. |
-| `fetchOffsetBounds` | Check saved progress against the offsets Kafka still keeps. Pass `kafkaJsOffsetBounds(admin)` for KafkaJS, or provide a callback that reads partition bounds for Kafka Platform. |
+| `fetchOffsetBounds` | Check saved progress against the offsets Kafka still keeps. Pass `kafkaJsOffsetBounds(admin)` for KafkaJS or `kafkaPlatformOffsetBounds(kafka.admin)` for Kafka Platform. |
 
 ## Choose when to write a batch
 
@@ -26,7 +26,7 @@ written, and how a pipeline resumes after a restart.
 | `maxBatchWaitMs` | Maximum time to wait before writing a batch. The default is 60 seconds. A lower value writes sooner and creates commits more often. |
 | `maxBufferedRecords` | Target number of buffered records. The default is 5,000; one Kafka batch can be larger. |
 | `onProgress`, `onAssignment`, `onError` | Receive progress, partition assignment, and error updates. Callback errors go to `onError`. |
-| `onPoisonBatch` | Called when mapping or writing a batch fails. Save the batch to a dead-letter store (a place to keep failed records), then return `'skip'`; return `'retry'` to try it again. A skipped batch advances every sink. Other sinks skip rows they already saved. |
+| `onPoisonBatch` | Called when mapping or writing fails. For mapping failures, `records` contains each failed topic, partition, and offset once; `batchRecords` contains the full pending batch. Save `records` to a dead-letter store, then return `'skip'` to advance past those records in every sink while writing the good rows. Return `'retry'` to try the batch again. For a sink write failure, `records` contains the full pending batch because the failed rows cannot be identified individually. |
 
 The runner flushes when it reaches `maxBufferedRecords` or when
 `maxBatchWaitMs` elapses, whichever comes first. The timer starts when the first
