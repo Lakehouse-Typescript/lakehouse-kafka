@@ -1,10 +1,10 @@
 # lakehouse-kafka
 
-Kafka sends records through topics. `lakehouse-kafka` is a TypeScript library
-that reads those records with KafkaJS and writes them to Iceberg tables, Delta
-Lake tables, or both. Each table writer saves the last Kafka position with the
-rows it wrote. After a restart, it resumes from that position and skips rows
-already saved.
+Kafka sends records through topics. `lakehouse-kafka` reads those records with
+`kafka-platform` or KafkaJS and writes them to Iceberg tables, Delta Lake
+tables, or both. Each table writer saves the last Kafka position with the rows
+it wrote. After a restart, it resumes from that position and skips rows already
+saved.
 
 ## Data flow
 
@@ -31,7 +31,13 @@ Use Node.js 22.15 or later for Iceberg sinks. If you use Delta Lake, use
 Node.js 24 or later because `delta-typescript` requires it.
 
 ```sh
-npm install lakehouse-kafka kafkajs iceberg-typescript
+npm install lakehouse-kafka kafka-platform iceberg-typescript
+```
+
+KafkaJS is also available as an optional consumer adapter:
+
+```sh
+npm install kafkajs
 ```
 
 For Delta Lake, also install `delta-typescript`:
@@ -62,13 +68,12 @@ The Iceberg table must have these fields:
 - `value`: nullable string
 
 ```ts
-import { Kafka } from 'kafkajs';
+import { KafkaClient } from 'kafka-platform/client';
 import { RestCatalog } from 'iceberg-typescript/rest';
 import {
   IcebergSinkAdapter,
   KafkaLakehouseSink,
-  kafkaJsOffsetBounds,
-  runKafkaJsSink,
+  runKafkaClientSink,
 } from 'lakehouse-kafka';
 
 function decodeValue(value: unknown) {
@@ -79,15 +84,10 @@ function decodeValue(value: unknown) {
 
 const topic = 'orders';
 const groupId = 'orders-sink';
-const kafka = new Kafka({
+const kafka = new KafkaClient({
   clientId: 'orders-sink',
   brokers: process.env.KAFKA_BROKERS!.split(','),
 });
-const admin = kafka.admin();
-await admin.connect();
-
-// Read committed records from transactional topics.
-const consumer = kafka.consumer({ groupId, readUncommitted: false });
 const catalog = await RestCatalog.connect(process.env.ICEBERG_REST_URL!, {
   token: process.env.ICEBERG_REST_TOKEN!,
   warehouse: process.env.ICEBERG_WAREHOUSE!,
@@ -118,16 +118,21 @@ process.once('SIGINT', () => stop.abort());
 process.once('SIGTERM', () => stop.abort());
 
 try {
-  await runKafkaJsSink(consumer, sink, {
+  await runKafkaClientSink(kafka, sink, {
     signal: stop.signal,
-    fetchOffsetBounds: kafkaJsOffsetBounds(admin),
+    consumerOptions: { isolationLevel: 'read_committed' },
   });
 } finally {
-  await admin.disconnect();
+  kafka.disconnect();
 }
 ```
 
 The example uses [`RestCatalog.connect` from `iceberg-typescript`][rest-catalog-guide].
+
+`runKafkaClientSink` creates a consumer for the sink's configured group, turns
+off Kafka auto-commit, and closes that consumer when the signal aborts. The
+shared `KafkaClient` stays available for other application work. To use KafkaJS,
+create a KafkaJS consumer and pass it to `runKafkaJsSink` instead.
 
 ### Add Delta Lake
 

@@ -17,7 +17,7 @@ written, and how a pipeline resumes after a restart.
 | --- | --- |
 | `initialOffset` | New partitions start at the earliest record Kafka still keeps. Use `latest` to start at the current end, and pass `fetchOffsetBounds`. |
 | `initialOffsets` | Set the exact starting offset for selected partitions. |
-| `fetchOffsetBounds` | Connect a Kafka Admin client so the runner can check saved progress against the offsets Kafka still keeps. |
+| `fetchOffsetBounds` | Check saved progress against the offsets Kafka still keeps. Pass `kafkaJsOffsetBounds(admin)` for KafkaJS, or provide a callback that reads partition bounds for Kafka Platform. |
 
 ## Choose when to write a batch
 
@@ -28,10 +28,23 @@ written, and how a pipeline resumes after a restart.
 | `onProgress`, `onAssignment`, `onError` | Receive progress, partition assignment, and error updates. Callback errors go to `onError`. |
 | `onPoisonBatch` | Called when mapping or writing a batch fails. Save the batch to a dead-letter store (a place to keep failed records), then return `'skip'`; return `'retry'` to try it again. A skipped batch advances every sink. Other sinks skip rows they already saved. |
 
-The runner sends heartbeats while it writes. To check offsets against Kafka,
-pass `fetchOffsetBounds: kafkaJsOffsetBounds(admin)` and connect the Admin
-client first. Delta Lake writes one transaction marker per partition in each
-batch, so a longer batch wait also reduces the number of Delta commits.
+The runner flushes when it reaches `maxBufferedRecords` or when
+`maxBatchWaitMs` elapses, whichever comes first. The timer starts when the first
+Kafka batch is buffered. A Kafka batch can take the record count past the
+configured threshold. For a steady input rate of 24 records every 20 seconds,
+the 60-second default can combine about 72 records per write when arrivals are
+evenly spaced. With a 500 ms wait, batches arriving more than 500 ms apart can
+be written separately. Burst-shaped traffic can combine records differently,
+so use observed batch sizes and freshness needs to choose the wait.
+
+For Iceberg, each non-empty write can create a table commit and small batches
+can leave small data files. Longer waits coalesce more records into each write;
+scheduled compaction can combine eligible small files later. The runner also
+sends heartbeats while it writes. To check offsets against Kafka, provide
+`fetchOffsetBounds`; the KafkaJS adapter includes
+`kafkaJsOffsetBounds(admin)`. Delta Lake writes one transaction marker per
+partition in each batch, so a longer batch wait also reduces the number of
+Delta commits.
 
 ## Retry table commits
 
@@ -41,8 +54,9 @@ the first attempt; the default is `4`. Each retry reloads the latest table
 state and checks its durable Kafka checkpoint before writing.
 
 The KafkaJS runner retries group offset commits with exponential backoff, from
-250 ms up to 5 seconds. The table checkpoints remain the recovery position if
-Kafka has not accepted a group offset commit before a restart.
+250 ms up to 5 seconds. If a Kafka Platform run exits on a consumer error,
+start a new run to resume. Both runners use durable table checkpoints as the
+recovery position when Kafka has not accepted a group offset commit.
 
 ## Keep source settings stable
 
@@ -73,5 +87,6 @@ promotions, use source snapshots written with exact Kafka offset ranges.
 
 ## Stop the consumer
 
-Pass an `AbortSignal` to a KafkaJS consumer. When the signal fires, the runner
-stops and disconnects the consumer.
+Pass an `AbortSignal` to either runner. When the signal fires, the runner stops
+and closes the consumer it owns. `runKafkaClientSink` leaves the shared native
+Kafka client open.
