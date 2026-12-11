@@ -17,6 +17,19 @@ export type {
   KafkaJsRunnerOptions,
   KafkaJsTopicOffsetLike,
 } from './kafka-js.js';
+export { runKafkaClientSink } from './kafka-client.js';
+export type {
+  KafkaClientConsumerLike,
+  KafkaClientConsumerOptions,
+  KafkaClientHeader,
+  KafkaClientLike,
+  KafkaClientNativeConsumerOptions,
+  KafkaClientOffsetCommit,
+  KafkaClientPartition,
+  KafkaClientRecord,
+  KafkaClientRebalanceListener,
+  KafkaClientRunnerOptions,
+} from './kafka-client.js';
 export type {
   CommitResult,
   DeltaTableLike,

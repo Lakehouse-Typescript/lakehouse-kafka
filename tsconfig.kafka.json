@@ -6,6 +6,7 @@
   },
   "include": [
     "src/**/*.ts",
-    "test/kafkajs-consumer.typecheck.ts"
+    "test/kafkajs-consumer.typecheck.ts",
+    "test/kafka-platform-consumer.typecheck.ts"
   ]
 }

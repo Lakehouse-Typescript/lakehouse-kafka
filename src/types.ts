@@ -3,7 +3,8 @@ export type TopicIdentity = string | (() => string | Promise<string>);
 export type KafkaHeaderValue =
   | Uint8Array
   | string
-  | readonly (Uint8Array | string)[]
+  | null
+  | readonly (Uint8Array | string | null)[]
   | undefined;
 export type KafkaHeaders = Readonly<Record<string, KafkaHeaderValue>>;
 
