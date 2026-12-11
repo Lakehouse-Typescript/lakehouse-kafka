@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+
+- Run lakehouse sinks with Kafka Platform's native consumer or KafkaJS.
+- Preserve null Kafka header values and repeated header keys.
+
+### Improved
+
+- Share offset recovery, batching, commit, and shutdown behavior across both consumers.
+- Apply and await partition seeks before processing records returned by a poll.
+
 ## 0.1.0
 
 ### Added

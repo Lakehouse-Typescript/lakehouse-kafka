@@ -1,10 +1,11 @@
 {
   "name": "lakehouse-kafka",
-  "version": "0.1.0",
-  "description": "Crash-safe KafkaJS sinks for writing records to Iceberg, Delta Lake, or both.",
+  "version": "0.2.0",
+  "description": "Crash-safe Kafka sinks using Kafka Platform or KafkaJS for Iceberg, Delta Lake, or both.",
   "keywords": [
     "kafka",
     "apache-kafka",
+    "kafka-platform",
     "kafkajs",
     "iceberg",
     "delta-lake",
@@ -56,6 +57,7 @@
   "peerDependencies": {
     "delta-typescript": ">=0.1.0 <0.4.0",
     "iceberg-typescript": ">=0.2.0 <0.8.0",
+    "kafka-platform": ">=0.1.0 <0.2.0",
     "kafkajs": ">=2.2.4 <3"
   },
   "peerDependenciesMeta": {
@@ -63,6 +65,9 @@
       "optional": true
     },
     "iceberg-typescript": {
+      "optional": true
+    },
+    "kafka-platform": {
       "optional": true
     },
     "kafkajs": {
@@ -74,6 +79,7 @@
     "@types/node": "^22.20.0",
     "eslint": "^10.16.0",
     "globals": "^17.15.0",
+    "kafka-platform": "0.1.0",
     "kafkajs": "^2.2.4",
     "typedoc": "0.28.20",
     "typescript": "^5.9.3",
