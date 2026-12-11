@@ -565,7 +565,7 @@ function batchPayload({ offset = '0', running = true, stale = false, heartbeat =
     batch: { topic: 'orders', partition: 0, messages: [{ offset }] },
     isRunning: () => running,
     isStale: () => stale,
-    resolveOffset() {},
+    resolveThrough() {},
     heartbeat,
   };
 }
@@ -1582,7 +1582,7 @@ test('KafkaJS runner handles fatal assignment errors and fallback crash errors',
     await crashConsumer.emit('crash', { payload: { restart: false } });
   };
   await assert.rejects(runKafkaJsSink(crashConsumer, runnerSink(), { signal: crashController.signal }),
-    /non-retriable consumer crash/u);
+    /non-retriable failure/u);
 
   const nestedConsumer = new RunnerConsumer({ events: { GROUP_JOIN: 'join' } });
   const nestedController = new AbortController();

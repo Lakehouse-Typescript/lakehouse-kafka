@@ -2,11 +2,11 @@ import { KafkaLakehouseError } from './errors.js';
 import { offsetBigInt } from './offset-utils.js';
 import { SinkFanoutError, type KafkaLakehouseSink, type FanoutResult } from './coordinator.js';
 import { updateCheckpoints } from './kafka-offsets.js';
-import type { KafkaJsEachBatchLike } from './kafka-js.js';
+import type { KafkaSinkBatchContext } from './kafka-sink-runner.js';
 import type { KafkaRecord, ResolvedKafkaSource, SinkCheckpoint } from './types.js';
 
 export interface BufferedBatch {
-  readonly payload: KafkaJsEachBatchLike;
+  readonly payload: KafkaSinkBatchContext;
   readonly records: readonly KafkaRecord[];
 }
 
@@ -119,7 +119,7 @@ export function createBatchBuffer({
             'Lakehouse sinks did not confirm the full Kafka batch; group offset was not committed',
           );
         }
-        payload.resolveOffset(finalMessage.offset);
+        payload.resolveThrough(finalMessage.offset);
         const previous = commits.get(batch.partition);
         if (previous === undefined || safeOffset > BigInt(previous)) {
           commits.set(batch.partition, safeOffset.toString());
