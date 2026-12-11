@@ -37,6 +37,18 @@ evenly spaced. With a 500 ms wait, batches arriving more than 500 ms apart can
 be written separately. Burst-shaped traffic can combine records differently,
 so use observed batch sizes and freshness needs to choose the wait.
 
+When a run processes a bounded set of records, it may finish below the record
+threshold. Set a shorter wait if that final batch should reach the table sooner:
+
+```ts
+await runKafkaJsSink(consumer, sink, { maxBatchWaitMs: 500 });
+```
+
+The timer starts when the first Kafka batch is buffered, so this caps the wait
+for a sparse batch at about 500 ms. Shorter waits write more often and can
+create smaller Iceberg files; longer waits combine more records into each
+write.
+
 For Iceberg, each non-empty write can create a table commit and small batches
 can leave small data files. Longer waits coalesce more records into each write;
 scheduled compaction can combine eligible small files later. The runner also
