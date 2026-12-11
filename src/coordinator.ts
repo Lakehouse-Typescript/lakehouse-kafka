@@ -58,12 +58,54 @@ export interface KafkaLakehouseSinkOptions {
 }
 
 export interface PoisonBatchFailure {
+  /** Records to quarantine. Mapping failures are deduplicated by topic, partition, and offset. */
   readonly records: readonly KafkaRecord[];
+  /** Full pending batch for context when only some records need quarantine. */
+  readonly batchRecords: readonly KafkaRecord[];
   readonly failures: readonly {
     readonly sink: string;
+    /** All sinks that failed to map this record. */
+    readonly sinks?: readonly string[];
     readonly record?: KafkaRecord;
     readonly error: unknown;
+    /** All mapping errors reported for this record. */
+    readonly errors?: readonly unknown[];
   }[];
+}
+
+function recordPositionKey(record: KafkaRecord): string {
+  return `${record.topic}\u0000${record.partition}\u0000${offsetBigInt(record.offset)}`;
+}
+
+function uniqueMappingFailures(
+  attempts: readonly SinkMappingAttempt[],
+): PoisonBatchFailure['failures'] {
+  const grouped = new Map<string, {
+    record: KafkaRecord;
+    sinks: string[];
+    errors: unknown[];
+  }>();
+  for (const { sink, outcomes } of attempts) {
+    for (const outcome of outcomes) {
+      if (outcome.ok) continue;
+      const key = recordPositionKey(outcome.record);
+      const failure = grouped.get(key) ?? {
+        record: outcome.record,
+        sinks: [],
+        errors: [],
+      };
+      if (!failure.sinks.includes(sink)) failure.sinks.push(sink);
+      failure.errors.push(outcome.error);
+      grouped.set(key, failure);
+    }
+  }
+  return [...grouped.values()].map(({ record, sinks, errors }) => ({
+    sink: sinks[0]!,
+    sinks,
+    record,
+    error: errors[0],
+    errors,
+  }));
 }
 
 export class SinkFanoutError extends KafkaLakehouseError {
@@ -178,11 +220,12 @@ export class KafkaLakehouseSink {
 
   private async decidePoisonBatch(
     records: readonly KafkaRecord[],
+    batchRecords: readonly KafkaRecord[],
     failures: PoisonBatchFailure['failures'],
     statuses: Map<string, SinkProgress>,
   ): Promise<'retry' | 'skip'> {
     try {
-      return await this.onPoisonBatch?.({ records, failures }) ?? 'retry';
+      return await this.onPoisonBatch?.({ records, batchRecords, failures }) ?? 'retry';
     } catch (cause) {
       this.failBatch(statuses, { cause });
     }
@@ -396,22 +439,35 @@ export class KafkaLakehouseSink {
     }
 
     const mappingAttempts = await this.mapRecordsForSinks(pending, source, before);
-    const mappingFailures = mappingAttempts.flatMap(({ sink, outcomes }) => outcomes.flatMap((outcome) =>
-      outcome.ok ? [] : [{ sink, record: outcome.record, error: outcome.error }]));
-    const skipped = mappingFailures.length > 0;
+    const mappingFailures = uniqueMappingFailures(mappingAttempts);
+    let skipped = false;
     const rowsBySink = new Map<string, readonly unknown[]>();
 
     if (mappingFailures.length > 0) {
       const fallbackError = mappingFailures[0]!.error;
       const statuses = this.failureStatusesFor(target, before, (sink) =>
-        mappingFailures.find((failure) => failure.sink === sink)?.error ?? fallbackError);
+        mappingFailures.find((failure) =>
+          failure.sink === sink || failure.sinks?.includes(sink))?.error ?? fallbackError);
       this.latestStatuses = statuses;
-      const decision = await this.decidePoisonBatch(pending, mappingFailures, statuses);
+      const poisonRecords = mappingFailures.map(({ record }) => record!);
+      const decision = await this.decidePoisonBatch(
+        poisonRecords,
+        pending,
+        mappingFailures,
+        statuses,
+      );
       if (decision !== 'skip') {
         this.failBatch(statuses);
       }
-      for (const [sink, rows] of this.skippedRowsFor(pending)) {
-        rowsBySink.set(sink, rows);
+      skipped = true;
+      const poisonKeys = new Set(poisonRecords.map(recordPositionKey));
+      for (const attempt of mappingAttempts) {
+        rowsBySink.set(attempt.sink, attempt.outcomes.map((outcome, index) => {
+          const record = pending[index]!;
+          return !outcome.ok || poisonKeys.has(recordPositionKey(record))
+            ? SKIPPED_ROW
+            : outcome.row;
+        }));
       }
     } else {
       for (const attempt of mappingAttempts) {
@@ -431,7 +487,7 @@ export class KafkaLakehouseSink {
         sink,
         error: error ?? new Error(`Sink ${sink} did not confirm the batch`),
       }));
-      const decision = await this.decidePoisonBatch(pending, failures, statuses);
+      const decision = await this.decidePoisonBatch(pending, pending, failures, statuses);
       if (decision === 'skip') {
         attempts = await this.writeBatchToSinks(
           pending,

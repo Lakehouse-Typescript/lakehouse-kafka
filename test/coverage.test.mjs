@@ -42,6 +42,13 @@ import { isCommitConflict, normalizeWriterEpoch, TopicIdentityResetGuard } from 
 import { DeltaSinkAdapter } from '../dist/delta-sink.js';
 import { IcebergSinkAdapter } from '../dist/iceberg-sink.js';
 import { kafkaJsOffsetBounds, runKafkaJsSink } from '../dist/kafka-js.js';
+import {
+  batchOffsetRanges,
+  indexOffsetRanges,
+  isPickedOffset,
+  parseOffsetRanges,
+  reconcileOffsetRanges,
+} from '../dist/iceberg-offset-ranges.js';
 import { SKIPPED_ROW } from '../dist/skipped-row.js';
 
 const sourceInput = { topic: 'orders', groupId: 'orders-group', topicIdentity: 'incarnation-1' };
@@ -67,6 +74,71 @@ function persisted({
 } = {}) {
   return JSON.stringify({ topicIdentity, nextOffsets, writerEpoch, commitId, ...provenance });
 }
+
+test('Iceberg offset ranges validate, merge, reconcile, and select picked offsets', () => {
+  assert.equal(parseOffsetRanges(undefined), undefined);
+  assert.deepEqual(parseOffsetRanges([]), []);
+  assert.deepEqual(parseOffsetRanges([[1, '3', '5']]), [[1, '3', '5']]);
+  for (const malformed of [
+    null,
+    'not an array',
+    [null],
+    [[1, '2']],
+    [['1', '0', '1']],
+    [[Number.MAX_SAFE_INTEGER + 1, '0', '1']],
+    [[-1, '0', '1']],
+    [[1, 0, '1']],
+    [[1, '-1', '2']],
+    [[1, '0', 1]],
+    [[1, '0', '-1']],
+    [[1, '2', '2']],
+    [[1, '3', '2']],
+  ]) {
+    assert.throws(() => parseOffsetRanges(malformed), /Malformed offset/u);
+  }
+
+  assert.deepEqual(batchOffsetRanges([
+    { partition: 2, offset: '4' },
+    { partition: 1, offset: '2' },
+    { partition: 1, offset: '1' },
+    { partition: 1, offset: '1' },
+    { partition: 1, offset: '4' },
+  ]), [
+    [1, '1', '3'],
+    [1, '4', '5'],
+    [2, '4', '5'],
+  ]);
+
+  const next = new Map([[1, 2n], [3, 5n]]);
+  const pending = reconcileOffsetRanges(next, [
+    [1, '0', '1'],
+    [1, '1', '2'],
+    [1, '2', '3'],
+    [1, '5', '7'],
+    [2, '1', '3'],
+    [3, '2', '4'],
+  ]);
+  assert.equal(next.get(1), 3n);
+  assert.equal(next.get(3), 5n);
+  assert.equal(next.has(2), false);
+  assert.deepEqual(pending, [[1, '5', '7'], [2, '1', '3']]);
+
+  const indexed = indexOffsetRanges([
+    ...pending,
+    [1, '9', '10'],
+  ]);
+  assert.deepEqual(indexed.get(1), [
+    { partition: 1, firstOffset: 5n, nextOffset: 7n },
+    { partition: 1, firstOffset: 9n, nextOffset: 10n },
+  ]);
+  assert.equal(isPickedOffset({ pickedOffsets: indexed }, 1, 5n), true);
+  assert.equal(isPickedOffset({ pickedOffsets: indexed }, 1, 9n), true);
+  assert.equal(isPickedOffset({ pickedOffsets: indexed }, 1, 8n), false);
+  assert.equal(isPickedOffset({ pickedOffsets: indexed }, 1, 10n), false);
+  assert.equal(isPickedOffset({ pickedOffsets: indexed }, 1, 4n), false);
+  assert.equal(isPickedOffset({ pickedOffsets: indexed }, 2, 0n), false);
+  assert.equal(isPickedOffset({ pickedOffsets: indexed }, 3, 6n), false);
+});
 
 test('checkpoint helpers validate inputs and preserve stable identities', async () => {
   assert.equal(offsetBigInt('9007199254740993'), 9007199254740993n);
@@ -171,6 +243,10 @@ test('Iceberg checkpoint reader handles malformed ancestry and table properties'
     'current-snapshot-id': 1,
     snapshots: [{ 'snapshot-id': 1, 'parent-snapshot-id': 2 }],
   }, 'main', key), (error) => error.code === 'CHECKPOINT_EXPIRED');
+  assert.throws(() => readIcebergCheckpoint({
+    'current-snapshot-id': 1,
+    snapshots: [{ 'snapshot-id': 1, summary: { 'source-snapshot-id': 'bad' } }],
+  }, 'main', key), (error) => error.code === 'INVALID_CHECKPOINT');
 
   for (const malformed of ['{', 'null', '[]', '"text"', '{"topicIdentity":"id"}', JSON.stringify({
     topicIdentity: 'id', nextOffsets: { 0: 'not-an-offset' }, writerEpoch: '1', commitId: 'c',
@@ -212,6 +288,15 @@ test('Iceberg checkpoint reader handles malformed ancestry and table properties'
   assert.deepEqual(rewrittenHead.nextOffsets, { 0: '12', 1: '4' });
   assert.equal(rewrittenHead.writerEpoch, '5');
   assert.equal(rewrittenHead.commitId, 'c5');
+
+  const validBranchWithMalformedOffBranchMarker = readIcebergCheckpoint({
+    'current-snapshot-id': 1,
+    snapshots: [
+      { 'snapshot-id': 1, summary: { [key]: valid } },
+      { 'snapshot-id': 9, summary: { [key]: '{malformed' } },
+    ],
+  }, 'main', key);
+  assert.equal(validBranchWithMalformedOffBranchMarker.commitId, 'c2');
 
   assert.throws(() => readIcebergCheckpoint({ 'current-snapshot-id': 9, properties: {
     a: valid,
@@ -307,6 +392,20 @@ test('Iceberg preserves sparse picked offsets without adopting the origin waterm
   assert.deepEqual(rootPick.nextOffsets, { 0: '1' });
   assert.deepEqual(rootPick.pendingOffsets, restored.pendingOffsets);
   assert.throws(() => readIcebergCheckpoint({
+    'current-snapshot-id': 5,
+    snapshots: [
+      native,
+      {
+        'snapshot-id': 6, 'parent-snapshot-id': 2,
+        summary: { [key]: at(4, 'c6', {
+          topicIdentity: 'other-incarnation',
+          batchOffsets: [[0, '3', '4']],
+        }) },
+      },
+      { 'snapshot-id': 5, 'parent-snapshot-id': 1, summary: { 'source-snapshot-id': '6' } },
+    ],
+  }, 'main', key, 'p'), (error) => error.code === 'INVALID_CHECKPOINT');
+  assert.throws(() => readIcebergCheckpoint({
     'current-snapshot-id': 4,
     snapshots: [source, pick],
   }, 'main', key, 'p'), { code: 'CHECKPOINT_EXPIRED' });
@@ -322,6 +421,33 @@ test('Iceberg preserves sparse picked offsets without adopting the origin waterm
   }, 'main', key, 'p');
   assert.deepEqual(reconciled.nextOffsets, { 0: '4' });
   assert.deepEqual(reconciled.pendingOffsets, [[0, '5', '6']]);
+});
+
+test('Iceberg sink skips a picked row that is already in the destination table', async () => {
+  const source = await resolveSource(sourceInput);
+  const key = icebergCheckpointKey(source);
+  const catalog = new MemoryIcebergCatalog({
+    'current-snapshot-id': 1n,
+    snapshots: [{
+      'snapshot-id': 1n,
+      summary: {
+        [key]: persisted({
+          nextOffsets: { 0: '1' },
+          pendingOffsets: [[0, '2', '3']],
+        }),
+      },
+    }],
+    properties: {},
+  });
+  const sink = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+
+  const result = await sink.writeBatch([record(0, '2')], [{ id: 2 }]);
+
+  assert.equal(result.insertedRows, 0);
+  assert.equal(catalog.appendCalls.length, 0);
+  assert.deepEqual(result.checkpoint.pickedOffsets.get(0), [
+    { partition: 0, firstOffset: 2n, nextOffset: 3n },
+  ]);
 });
 
 test('batch helpers reject malformed rows and detect record or row conflicts', () => {
@@ -368,6 +494,12 @@ test('offset helpers cover checkpoint, bounds, and replacement branches', () => 
   assert.equal(startOffset(new Map(), 3, 'earliest'), 0n);
   assert.equal(startOffset(checkpoints, 0, 'latest', [{ partition: 0, low: 0n, high: 14n }]), 10n);
   assert.equal(startOffset(checkpoints, 0, 'latest'), 10n);
+  const pickedCheckpoint = checkpoint('picked', new Map(), {
+    pickedOffsets: new Map([[0, [{ partition: 0, firstOffset: 8n, nextOffset: 12n }]]]),
+  });
+  assert.throws(() => validateBounds(new Map([['picked', pickedCheckpoint]]), [
+    { partition: 0, low: 0n, high: 11n },
+  ], 'earliest'), (error) => error.code === 'OFFSET_REGRESSION');
   assert.throws(() => startOffset(new Map(), 3, 'latest'), (error) => error.code === 'INVALID_ARGUMENT');
   assert.throws(() => startOffset(new Map([
     ['a', checkpoint('a', new Map([[3, 5n]]))], ['b', checkpoint('b')],
@@ -403,7 +535,8 @@ test('error and sink utility helpers return stable classifications', async () =>
   assert.equal(isCommitConflict('no'), false);
   for (const candidate of [
     { code: 'COMMIT_CONFLICT' }, { code: 'DELTA_COMMIT_CONFLICT' },
-    { icebergCode: 'COMMIT_CONFLICT' }, { status: 409 }, { statusCode: 409 },
+    { deltaCode: 'COMMIT_CONFLICT' }, { icebergCode: 'COMMIT_CONFLICT' },
+    { status: 409 }, { statusCode: 409 },
   ]) assert.equal(isCommitConflict(candidate), true);
   assert.equal(isCommitConflict({ status: 500 }), false);
 
@@ -774,6 +907,27 @@ test('coordinator validates configuration and checkpoint failures', async () => 
   assert.equal(fanout.cause.message, 'cause');
 });
 
+test('coordinator fences a writer behind the current sink epoch', async () => {
+  let mappings = 0;
+  const adapter = {
+    name: 'fenced',
+    async checkpoint() { return checkpoint('fenced', new Map(), { writerEpoch: 2n }); },
+    async writeBatch() { assert.fail('a fenced writer must not write'); },
+  };
+  const coordinator = new KafkaLakehouseSink(sourceInput, [{
+    adapter,
+    mapRecord() { mappings += 1; return {}; },
+  }], { writerEpoch: 1n });
+
+  await assert.rejects(coordinator.processBatch([record()]), (error) => {
+    assert.ok(error instanceof SinkFanoutError);
+    assert.equal(error.statuses.get('fenced').confirmed, false);
+    assert.equal(error.statuses.get('fenced').error.code, 'WRITER_FENCED');
+    return true;
+  });
+  assert.equal(mappings, 0);
+});
+
 test('coordinator handles mapping decisions and post-write checkpoint outcomes', async () => {
   let writes = 0;
   const adapter = {
@@ -931,34 +1085,54 @@ test('coordinator skips mapping records already durable at one sink', async () =
 });
 
 test('coordinator skips a poison record across sinks after explicit approval', async () => {
-  const mappingError = new Error('invalid record');
+  const records = Array.from({ length: 11 }, (_, index) => record(0, index));
   const writes = [];
   const adapter = (name) => ({
     name,
     async checkpoint() { return checkpoint(name); },
-    async writeBatch(_records, rows) {
-      writes.push([name, rows]);
+    async writeBatch(batch, rows) {
+      writes.push([name, batch, rows]);
       return {
-        checkpoint: checkpoint(name, new Map([[0, 1n]])),
-        insertedRows: 0,
+        checkpoint: checkpoint(name, new Map([[0, 11n]])),
+        insertedRows: rows.filter((row) => row !== SKIPPED_ROW).length,
         commitId: name,
       };
     },
   });
-  let failures;
+  let callbackInput;
   const coordinator = new KafkaLakehouseSink(sourceInput, [
-    { adapter: adapter('broken'), mapRecord() { throw mappingError; } },
-    { adapter: adapter('healthy'), mapRecord: () => ({ id: 1 }) },
+    {
+      adapter: adapter('broken'),
+      mapRecord(entry) {
+        if (BigInt(entry.offset) === 10n) throw new Error('invalid row for sink one');
+        return { id: entry.offset };
+      },
+    },
+    {
+      adapter: adapter('healthy'),
+      mapRecord(entry) {
+        if (BigInt(entry.offset) === 10n) throw new Error('invalid row for sink two');
+        return { id: entry.offset };
+      },
+    },
   ], {
-    onPoisonBatch(input) { failures = input.failures; return 'skip'; },
+    onPoisonBatch(input) { callbackInput = input; return 'skip'; },
   });
-  const result = await coordinator.processBatch([record()]);
-  assert.equal(failures.length, 1);
-  assert.equal(failures[0].error, mappingError);
-  assert.deepEqual(writes.map(([name, rows]) => [name, rows[0] === SKIPPED_ROW]), [
-    ['broken', true], ['healthy', true],
+  const result = await coordinator.processBatch(records);
+  assert.deepEqual(callbackInput.records.map(({ offset }) => String(offset)), ['10']);
+  assert.equal(callbackInput.batchRecords.length, 11);
+  assert.equal(callbackInput.failures.length, 1);
+  assert.deepEqual(callbackInput.failures[0].sinks, ['broken', 'healthy']);
+  assert.equal(callbackInput.failures[0].errors.length, 2);
+  assert.deepEqual(writes.map(([name, batch, rows]) => [
+    name,
+    batch.length,
+    rows.slice(0, 10).every((row) => row !== SKIPPED_ROW),
+    rows[10] === SKIPPED_ROW,
+  ]), [
+    ['broken', 11, true, true], ['healthy', 11, true, true],
   ]);
-  assert.equal(result.safeOffsets.get(0), 1n);
+  assert.equal(result.safeOffsets.get(0), 11n);
 });
 
 test('coordinator reports a fallback error when a sink rejects without a reason', async () => {

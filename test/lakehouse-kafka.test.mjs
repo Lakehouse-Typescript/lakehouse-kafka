@@ -291,6 +291,75 @@ test('Iceberg resolves an expired fast-forwarded branch from its matching table 
   assert.equal((await sink.checkpoint()).nextOffsets.get(0), 44n);
 });
 
+test('two consumers recover a concurrent Delta commit conflict', async () => {
+  const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 2);
+  const produced = topic.produce(2);
+  const shared = {
+    version: 0n,
+    transactions: new Map(),
+    rows: [],
+    firstWave: 0,
+    conflicts: 0,
+  };
+  let releaseFirstWave;
+  const firstWaveReady = new Promise((resolve) => {
+    releaseFirstWave = resolve;
+  });
+  class TableHandle {
+    get version() { return shared.version; }
+    get metadata() { return undefined; }
+    files() { return shared.rows.length === 0 ? [] : [{}]; }
+    async latest() { return new TableHandle(); }
+    transactionVersions(prefix) {
+      return new Map([...shared.transactions]
+        .filter(([appId]) => appId.startsWith(prefix)));
+    }
+    async append(rows, options) {
+      const attempt = ++shared.firstWave;
+      if (attempt <= 2) {
+        if (attempt === 2) releaseFirstWave();
+        await firstWaveReady;
+        if (attempt === 1) {
+          shared.conflicts += 1;
+          throw Object.assign(new Error('Delta commit version already exists'), {
+            deltaCode: 'COMMIT_CONFLICT',
+          });
+        }
+      }
+      const { appId, version } = options.transaction;
+      const known = shared.transactions.get(appId);
+      if (known !== undefined && known >= version) return new TableHandle();
+      shared.version += 1n;
+      shared.transactions.set(appId, version);
+      shared.rows.push(...rows);
+      return new TableHandle();
+    }
+  }
+  const createSink = () => new KafkaLakehouseSink(sourceInput, [{
+    adapter: new DeltaSinkAdapter(new TableHandle(), sourceInput, { conflictRetries: 3 }),
+    mapRecord: (entry) => ({ partition: entry.partition, offset: BigInt(entry.offset) }),
+  }], { writerEpoch: 1n });
+  const consumerZero = new FakeKafkaJsConsumer(topic, produced, [0n, 0n], {
+    assignment: [0],
+  });
+  const consumerOne = new FakeKafkaJsConsumer(topic, produced, [0n, 0n], {
+    assignment: [1],
+  });
+
+  await Promise.all([
+    runFastKafkaJsSink(consumerZero, createSink()),
+    runFastKafkaJsSink(consumerOne, createSink()),
+  ]);
+
+  assert.equal(shared.conflicts, 1);
+  assert.deepEqual(shared.rows.slice().sort((left, right) => left.partition - right.partition), [
+    { partition: 0, offset: 0n },
+    { partition: 1, offset: 0n },
+  ]);
+  assert.deepEqual(consumerZero.groupOffsets, [1n, 0n]);
+  assert.deepEqual(consumerOne.groupOffsets, [0n, 1n]);
+});
+
 test('direct Iceberg and Delta writes reject records from another topic', async () => {
   const wrongTopicRecord = { ...record(0, 0), topic: 'refunds' };
   const table = new FakeDeltaTable();
@@ -602,7 +671,7 @@ test('KafkaJS runner does not commit group offsets when a lakehouse sink fails',
   assert.ok(reportedError instanceof SinkFanoutError);
 });
 
-test('KafkaJS runner skips a failed batch only after its dead-letter callback acknowledges it', async () => {
+test('KafkaJS runner skips only poison records after dead-letter acknowledgement', async () => {
   const events = [];
   const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);
   const produced = topic.produce(2);
@@ -627,10 +696,10 @@ test('KafkaJS runner skips a failed batch only after its dead-letter callback ac
 
   await runFastKafkaJsSink(consumer, coordinator);
 
-  assert.deepEqual(deadLettered.map(({ offset }) => String(offset)), ['0', '1']);
+  assert.deepEqual(deadLettered.map(({ offset }) => String(offset)), ['1']);
   assert.equal(seenFailures.length, 1);
   assert.equal(String(seenFailures[0].record.offset), '1');
-  assert.deepEqual(iceberg.rows, []);
+  assert.deepEqual(iceberg.rows, [{ offset: '0' }]);
   assert.equal(iceberg.offsets.get(0), 2n);
   assert.equal(consumer.groupOffsets[0], 2n);
 });

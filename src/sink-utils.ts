@@ -97,12 +97,14 @@ export function isCommitConflict(error: unknown): boolean {
   }
   const value = error as {
     code?: unknown;
+    deltaCode?: unknown;
     icebergCode?: unknown;
     status?: unknown;
     statusCode?: unknown;
   };
   return value.code === 'COMMIT_CONFLICT' || value.code === 'DELTA_COMMIT_CONFLICT' ||
-    value.icebergCode === 'COMMIT_CONFLICT' || value.status === 409 || value.statusCode === 409;
+    value.deltaCode === 'COMMIT_CONFLICT' || value.icebergCode === 'COMMIT_CONFLICT' ||
+    value.status === 409 || value.statusCode === 409;
 }
 
 export class TopicIdentityResetGuard {
