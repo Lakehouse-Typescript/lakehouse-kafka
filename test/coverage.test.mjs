@@ -745,7 +745,9 @@ test('coordinator validates configuration and checkpoint failures', async () => 
   assert.throws(() => new KafkaLakehouseSink(sourceInput, [{ adapter, mapRecord: () => ({}) }], -1n),
     (error) => error.code === 'INVALID_ARGUMENT');
   const coordinator = new KafkaLakehouseSink(sourceInput, [{ adapter, mapRecord: () => ({}) }]);
-  assert.equal((await coordinator.processBatch([])).statuses.get('same').confirmed, true);
+  const emptyBatch = await coordinator.processBatch([]);
+  assert.equal(emptyBatch.statuses.get('same').confirmed, true);
+  assert.equal(emptyBatch.statuses.get('same').insertedRows, 0);
   await assert.rejects(coordinator.processBatch([record(0, '0', 'other')]), (error) => error.code === 'INVALID_ARGUMENT');
   assert.deepEqual([...await coordinator.checkpoints()].map(([name]) => name), ['same']);
 
@@ -890,6 +892,8 @@ test('coordinator avoids mapping and writing batches already durable at every si
   assert.equal(writes, 0);
   assert.equal(result.statuses.get('first').confirmed, true);
   assert.equal(result.statuses.get('second').confirmed, true);
+  assert.equal(result.statuses.get('first').insertedRows, 0);
+  assert.equal(result.statuses.get('second').insertedRows, 0);
   assert.equal(result.safeOffsets.get(0), 2n);
 });
 

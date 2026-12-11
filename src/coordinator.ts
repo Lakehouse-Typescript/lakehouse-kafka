@@ -328,7 +328,7 @@ export class KafkaLakehouseSink {
       const emptyTarget = new Map<number, bigint>();
       const statuses = new Map([...checkpoints].map(([sink, checkpoint]) => [
         sink,
-        createSinkProgress(sink, emptyTarget, checkpoint, true),
+        createSinkProgress(sink, emptyTarget, checkpoint, true, { insertedRows: 0 }),
       ]));
       this.latestStatuses = statuses;
       return {
@@ -386,6 +386,7 @@ export class KafkaLakehouseSink {
           target,
           checkpoint,
           true,
+          { insertedRows: 0 },
         ));
       }
       this.latestStatuses = statuses;
