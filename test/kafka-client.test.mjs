@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KafkaLakehouseSink, runKafkaClientSink } from '../dist/index.js';
+import { KafkaLakehouseSink, kafkaPlatformOffsetBounds, runKafkaClientSink } from '../dist/index.js';
 
 const source = {
   topic: 'orders',
@@ -54,7 +54,7 @@ function makeSink(observedRecords = []) {
   }]);
 }
 
-function makeNativeClient({ records = [], pollError, seekPromise, assignment = [{
+function makeNativeClient({ records = [], pollError, seekPromise, closeError, assignment = [{
   topic: source.topic,
   partition: 0,
 }] } = {}) {
@@ -107,6 +107,7 @@ function makeNativeClient({ records = [], pollError, seekPromise, assignment = [
     },
     async close() {
       state.closeCalls += 1;
+      if (closeError) throw closeError;
     },
   };
   const client = {
@@ -177,7 +178,10 @@ test('Kafka Platform runner applies async assignment seeks before writing and pr
 
 test('Kafka Platform poll failures reject the runner and close its consumer', async () => {
   const failure = new Error('poll failed');
-  const { client, state } = makeNativeClient({ pollError: failure });
+  const { client, state } = makeNativeClient({
+    pollError: failure,
+    closeError: new Error('close failed after poll failure'),
+  });
 
   await assert.rejects(
     runKafkaClientSink(client, makeSink(), { signal: new AbortController().signal }),
@@ -185,6 +189,178 @@ test('Kafka Platform poll failures reject the runner and close its consumer', as
   );
 
   assert.equal(state.commits.length, 0);
-  assert.equal(state.closeCalls, 1);
+  assert.equal(state.closeCalls, 2);
   assert.equal(state.clientDisconnectCalls, 0);
+});
+
+test('Kafka Platform runner stops idle multi-partition polling on abort', async () => {
+  const { client, state } = makeNativeClient({
+    assignment: [
+      { topic: source.topic, partition: 0 },
+      { topic: source.topic, partition: 1 },
+    ],
+  });
+  const controller = new AbortController();
+  const run = runKafkaClientSink(client, makeSink(), {
+    signal: controller.signal,
+    fromBeginning: false,
+    maxBatchWaitMs: 0,
+    fetchOffsetBounds: async () => [
+      { partition: 0, low: 0n, high: 5n },
+      { partition: 1, low: 0n, high: 6n },
+    ],
+  });
+
+  await state.firstPollReturned.promise;
+  assert.equal(state.nativeOptions.autoOffsetReset, 'latest');
+  assert.deepEqual(state.seeks.map(({ partition, offset }) => [partition, offset]), [
+    [0, 5n],
+    [1, 6n],
+  ]);
+  controller.abort();
+  await run;
+
+  assert.equal(state.commits.length, 0);
+  assert.equal(state.closeCalls, 1);
+});
+
+test('Kafka Platform runner omits empty headers when mapping records', async () => {
+  const observed = [];
+  const { client, state } = makeNativeClient({ records: [{
+    topic: source.topic,
+    partition: 0,
+    offset: 0n,
+    timestamp: 1_700_000_000_000n,
+    key: null,
+    value: Uint8Array.of(2),
+    headers: [],
+  }] });
+  const controller = new AbortController();
+  const run = runKafkaClientSink(client, makeSink(observed), {
+    signal: controller.signal,
+    maxBatchWaitMs: 0,
+  });
+
+  await state.committed.promise;
+  controller.abort();
+  await run;
+
+  assert.equal(observed.length, 1);
+  assert.equal(observed[0].headers, undefined);
+});
+
+test('Kafka Platform runner groups records from the same partition into one batch', async () => {
+  const observed = [];
+  const { client, state } = makeNativeClient({ records: [
+    {
+      topic: source.topic,
+      partition: 0,
+      offset: 0n,
+      timestamp: 1_700_000_000_000n,
+      key: null,
+      value: Uint8Array.of(2),
+      headers: [],
+    },
+    {
+      topic: source.topic,
+      partition: 0,
+      offset: 1n,
+      timestamp: 1_700_000_000_001n,
+      key: Uint8Array.of(3),
+      value: Uint8Array.of(4),
+      headers: [{ key: 'trace', value: Uint8Array.of(5) }],
+    },
+  ] });
+  const controller = new AbortController();
+  const run = runKafkaClientSink(client, makeSink(observed), {
+    signal: controller.signal,
+    maxBatchWaitMs: 0,
+    maxBufferedRecords: 2,
+  });
+
+  const committed = await state.committed.promise;
+  controller.abort();
+  await run;
+
+  assert.deepEqual(observed.map(({ offset }) => String(offset)), ['0', '1']);
+  assert.deepEqual(observed[0].headers, undefined);
+  assert.deepEqual([...observed[1].headers.trace], [5]);
+  assert.deepEqual(committed, [{ topic: source.topic, partition: 0, offset: 2n }]);
+});
+
+test('Kafka Platform runner accepts revoked and lost partition callbacks', async () => {
+  const { client, state } = makeNativeClient();
+  const controller = new AbortController();
+  const run = runKafkaClientSink(client, makeSink(), { signal: controller.signal });
+
+  await state.firstPollReturned.promise;
+  await state.nativeOptions.rebalanceListener.onPartitionsRevoked();
+  await state.nativeOptions.rebalanceListener.onPartitionsLost([
+    { topic: source.topic, partition: 0 },
+  ]);
+  controller.abort();
+  await run;
+
+  assert.equal(state.closeCalls, 1);
+});
+
+test('Kafka Platform runner exits if aborted before or during source resolution', async () => {
+  let consumerCreations = 0;
+  const client = {
+    consumer() {
+      consumerCreations += 1;
+      throw new Error('an aborted runner must not create a consumer');
+    },
+  };
+  const aborted = new AbortController();
+  aborted.abort();
+  let sourceLookups = 0;
+  await runKafkaClientSink(client, {
+    async resolveSource() {
+      sourceLookups += 1;
+      throw new Error('an already-aborted runner must not resolve its source');
+    },
+  }, { signal: aborted.signal });
+  assert.equal(sourceLookups, 0);
+
+  const resolving = deferred();
+  const controller = new AbortController();
+  const run = runKafkaClientSink(client, {
+    resolveSource: () => resolving.promise,
+  }, { signal: controller.signal });
+  controller.abort();
+  resolving.resolve({ topic: source.topic, groupId: source.groupId, topicIdentity: source.topicIdentity });
+  await run;
+  assert.equal(consumerCreations, 0);
+});
+
+test('Kafka Platform runner reports a consumer close failure without a primary error', async () => {
+  const closeError = new Error('consumer close failed');
+  const { client, state } = makeNativeClient({ closeError });
+  const controller = new AbortController();
+  const run = runKafkaClientSink(client, makeSink(), {
+    signal: controller.signal,
+    maxBatchWaitMs: 0,
+  });
+
+  await state.firstPollReturned.promise;
+  controller.abort();
+  await assert.rejects(run, (error) => error === closeError);
+  assert.equal(state.closeCalls, 2);
+});
+
+test('Kafka Platform offset bounds helper adapts admin results', async () => {
+  const calls = [];
+  const fetchOffsetBounds = kafkaPlatformOffsetBounds({
+    topics: {
+      async fetchOffsetBounds(topic) {
+        calls.push(topic);
+        return [{ partition: 1, low: 8n, high: 13n }];
+      },
+    },
+  });
+  assert.deepEqual(await fetchOffsetBounds('orders'), [
+    { partition: 1, low: 8n, high: 13n },
+  ]);
+  assert.deepEqual(calls, ['orders']);
 });

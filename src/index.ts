@@ -17,7 +17,8 @@ export type {
   KafkaJsRunnerOptions,
   KafkaJsTopicOffsetLike,
 } from './kafka-js.js';
-export { runKafkaClientSink } from './kafka-client.js';
+export { kafkaPlatformOffsetBounds, runKafkaClientSink } from './kafka-client.js';
+export type { KafkaPlatformAdminLike } from './kafka-client.js';
 export type {
   KafkaClientConsumerLike,
   KafkaClientConsumerOptions,

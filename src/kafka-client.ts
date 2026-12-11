@@ -8,7 +8,19 @@ import {
   type KafkaSinkRunnerOptions,
 } from './kafka-sink-runner.js';
 import type { KafkaLakehouseSink } from './coordinator.js';
-import type { KafkaHeaderValue, KafkaHeaders } from './types.js';
+import type { KafkaHeaderValue, KafkaHeaders, OffsetBounds } from './types.js';
+
+export interface KafkaPlatformAdminLike {
+  readonly topics: {
+    fetchOffsetBounds(topic: string): Promise<readonly OffsetBounds[]>;
+  };
+}
+
+export function kafkaPlatformOffsetBounds(
+  admin: KafkaPlatformAdminLike,
+): (topic: string) => Promise<readonly OffsetBounds[]> {
+  return (topic) => admin.topics.fetchOffsetBounds(topic);
+}
 
 export interface KafkaClientConsumerOptions {
   readonly groupProtocol?: 'classic' | 'consumer';
