@@ -27,24 +27,22 @@ rows.
 
 ## Install
 
-Use Node.js 22.15 or later for Iceberg sinks. If you use Delta Lake, use
-Node.js 24 or later because `delta-typescript` requires it.
+Install `lakehouse-kafka` with the consumer and sink adapters you plan to use.
+Kafka Platform, KafkaJS, Iceberg, and Delta are optional peers, so you only
+install the connectors used by your pipeline.
 
-```sh
-npm install lakehouse-kafka kafka-platform iceberg-typescript
-```
+| Consumer | Iceberg sink | Delta sink |
+| --- | --- | --- |
+| Kafka Platform | `npm install lakehouse-kafka kafka-platform iceberg-typescript` | `npm install lakehouse-kafka kafka-platform delta-typescript` |
+| KafkaJS | `npm install lakehouse-kafka kafkajs iceberg-typescript` | `npm install lakehouse-kafka kafkajs delta-typescript` |
 
-KafkaJS is also available as an optional consumer adapter:
+Use Node.js 22.15 or later for Iceberg sinks. Delta sinks use Node.js 24 or
+later because `delta-typescript` requires it. To write to both formats, install
+both table packages and add both sink adapters to `KafkaLakehouseSink`.
 
-```sh
-npm install kafkajs
-```
-
-For Delta Lake, also install `delta-typescript`:
-
-```sh
-npm install delta-typescript
-```
+The Iceberg adapter works with any compatible Iceberg catalog client. Use
+`iceberg-catalog` and `iceberg-sql` when you want the local REST catalog shown
+in the [local workflow](docs/local-workflow.md).
 
 Before you run the example, create a Kafka topic and an Iceberg table. The
 table must have columns that match the rows returned by `mapRecord` below.
@@ -60,12 +58,18 @@ Set these environment variables:
 - `KAFKA_BROKERS`: Kafka broker addresses, separated by commas.
 - `KAFKA_TOPIC_IDENTITY`: a stable ID for this topic. Change it if you recreate the topic.
 - `ICEBERG_REST_URL`, `ICEBERG_REST_TOKEN`, and `ICEBERG_WAREHOUSE`: your catalog settings.
+- `ICEBERG_LOCAL_FILE_IO`: set to `true` when the client and catalog share local warehouse files.
 
 The Iceberg table must have these fields:
 
 - `kafka_partition`: integer
 - `kafka_offset`: long
 - `value`: nullable string
+
+For local development, set `ICEBERG_LOCAL_FILE_IO=true` when the client and
+catalog server can read the same warehouse files. This lets the client use the
+server's local file paths. For remote catalogs, configure a storage adapter
+that can access the warehouse.
 
 ```ts
 import { KafkaClient } from 'kafka-platform/client';
@@ -91,6 +95,7 @@ const kafka = new KafkaClient({
 const catalog = await RestCatalog.connect(process.env.ICEBERG_REST_URL!, {
   token: process.env.ICEBERG_REST_TOKEN!,
   warehouse: process.env.ICEBERG_WAREHOUSE!,
+  allowLocalFileIO: process.env.ICEBERG_LOCAL_FILE_IO === 'true',
 });
 
 const source = {
@@ -120,6 +125,8 @@ process.once('SIGTERM', () => stop.abort());
 try {
   await runKafkaClientSink(kafka, sink, {
     signal: stop.signal,
+    maxBatchWaitMs: 1_000,
+    onProgress: () => console.info('Committed a batch'),
     consumerOptions: { isolationLevel: 'read_committed' },
   });
 } finally {
@@ -139,6 +146,10 @@ create a KafkaJS consumer and pass it to `runKafkaJsSink` instead.
 Open a Delta table and create a `DeltaSinkAdapter` for it. Add it to the sink
 list. Its `mapRecord` function must turn each Kafka record into a Delta row.
 
+For a complete local Kafka, Iceberg, and Delta walkthrough, see the
+[local workflow](docs/local-workflow.md). It also shows the shared-filesystem
+setting for a local REST catalog.
+
 ## Configure the consumer
 
 Choose where the consumer starts, how often it writes, and how it resumes after
@@ -153,13 +164,20 @@ uploads the HTML as the `api-reference` artifact.
 
 ```sh
 npm test
+npm run test:integration:kafka
 npm run test:integration:catalog
+npm run test:integration:published
 ```
+
+`npm run lint` and the `npm test` suite run on every push and pull request.
+The Kafka, catalog, and published-consumer integrations run from the manual
+**Integration tests** workflow in GitHub Actions. You can also run them locally
+with the commands above.
 
 The catalog integration needs built sibling checkouts of `iceberg-typescript`,
 `iceberg-sql`, `iceberg-catalog`, and `delta-typescript` (the checkout folder is
-named `delta-lake-ts`). The Kafka integration
-creates a temporary topic, sends records, runs the consumer, and checks sink
+named `delta-lake-ts`). The Kafka and published-consumer integrations create a
+temporary topic, write records to lakehouse tables, and check the saved data
 and group offsets. Set `KAFKA_BROKERS` to a broker that permits temporary topic
 creation and deletion.
 

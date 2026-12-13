@@ -15,9 +15,46 @@ written, and how a pipeline resumes after a restart.
 
 | Setting | Meaning |
 | --- | --- |
-| `initialOffset` | New partitions start at the earliest record Kafka still keeps. Use `latest` to start at the current end, and pass `fetchOffsetBounds`. |
+| `initialOffset` | New partitions start at the earliest retained record by default. Use `latest` to start at the current end, or `by_duration:PT15M` to start at the first record at or after a 15-minute lookback. |
 | `initialOffsets` | Set the exact starting offset for selected partitions. |
 | `fetchOffsetBounds` | Check saved progress against the offsets Kafka still keeps. Pass `kafkaJsOffsetBounds(admin)` for KafkaJS or `kafkaPlatformOffsetBounds(kafka.admin)` for Kafka Platform. |
+| `fetchOffsetsAtTimestamp` | Resolve a duration lookback to partition offsets. Pass `kafkaJsOffsetsAtTimestamp(admin)` for KafkaJS or `kafkaPlatformOffsetsAtTimestamp(kafka.admin)` for `runKafkaSink`; `runKafkaClientSink` reads it from the supplied Kafka Platform client. |
+
+Kafka Platform 0.3 provides the built-in timestamp lookup. KafkaJS provides the
+same feature through its admin client.
+
+Use days, hours, minutes, or seconds in a duration; fractional seconds are
+supported. The runner calculates the timestamp once, so partitions assigned
+later use the same lookback point.
+
+The Kafka Platform consumer, KafkaJS consumer, and Iceberg and Delta sinks are
+independent adapters. Install one consumer and one sink to run a single-format
+pipeline. Add the second sink only when the same records should be written to
+both formats. Iceberg SQL and Catalog are useful for queries and REST catalog
+service, and the lakehouse writer connects through the Iceberg client API.
+
+Timestamp lookbacks initialize partitions without a sink checkpoint or an
+explicit `initialOffsets` entry. Saved checkpoints and explicit starting
+offsets keep their established precedence. When the lookback is later than all
+records in a partition, `fetchOffsetBounds` supplies that partition's current
+end offset.
+
+```ts
+await runKafkaClientSink(kafka, sink, {
+  initialOffset: 'by_duration:PT15M',
+  fetchOffsetBounds: kafkaPlatformOffsetBounds(kafka.admin),
+});
+```
+
+For KafkaJS, pass both timestamp and bounds lookups from its admin client:
+
+```ts
+await runKafkaJsSink(consumer, sink, {
+  initialOffset: 'by_duration:PT15M',
+  fetchOffsetsAtTimestamp: kafkaJsOffsetsAtTimestamp(admin),
+  fetchOffsetBounds: kafkaJsOffsetBounds(admin),
+});
+```
 
 ## Choose when to write a batch
 
@@ -25,7 +62,8 @@ written, and how a pipeline resumes after a restart.
 | --- | --- |
 | `maxBatchWaitMs` | Maximum time to wait before writing a batch. The default is 60 seconds. A lower value writes sooner and creates commits more often. |
 | `maxBufferedRecords` | Target number of buffered records. The default is 5,000; one Kafka batch can be larger. |
-| `onProgress`, `onAssignment`, `onError` | Receive progress, partition assignment, and error updates. Callback errors go to `onError`. |
+| `destinationRetry` | Retry temporary destination failures with exponential backoff. Retries continue until shutdown by default; set `maxRetries` to limit them. |
+| `onProgress`, `onAssignment`, `onRetry`, `onError` | Receive progress, partition assignment, retry, and error updates. Callback errors go to `onError`. |
 | `onPoisonBatch` | Called when mapping or writing fails. For mapping failures, `records` contains each failed topic, partition, and offset once; `batchRecords` contains the full pending batch. Save `records` to a dead-letter store, then return `'skip'` to advance past those records in every sink while writing the good rows. Return `'retry'` to try the batch again. For a sink write failure, `records` contains the full pending batch because the failed rows cannot be identified individually. |
 
 The runner flushes when it reaches `maxBufferedRecords` or when
@@ -44,6 +82,39 @@ threshold. Set a shorter wait if that final batch should reach the table sooner:
 await runKafkaJsSink(consumer, sink, { maxBatchWaitMs: 500 });
 ```
 
+Use `onProgress` to log or publish a signal after each batch has been saved:
+
+```ts
+await runKafkaJsSink(consumer, sink, {
+  maxBatchWaitMs: 500,
+  onProgress: () => console.info('Saved a batch to the lakehouse'),
+});
+```
+
+Temporary destination failures are retried with exponential backoff, starting
+at 500 ms and capped at 30 seconds. By default, retries continue until the
+consumer stops or loses its partition assignment. Set `maxRetries` to bound the
+number of retries, or set it to `0` to disable automatic retries. Use
+`shouldRetry` when a custom adapter has its own transient error type, and use
+`onRetry` to report retry attempts:
+
+```ts
+await runKafkaJsSink(consumer, sink, {
+  destinationRetry: {
+    initialBackoffMs: 500,
+    maxBackoffMs: 30_000,
+    maxRetries: 12,
+  },
+  onRetry: ({ retry, delayMs }) => {
+    console.warn(`Destination retry ${retry} in ${delayMs} ms`);
+  },
+});
+```
+
+An unknown commit result goes to error handling instead of being retried,
+including when a custom `shouldRetry` function is set. The next run can recover
+from the durable table checkpoint before writing again.
+
 The timer starts when the first Kafka batch is buffered, so this caps the wait
 for a sparse batch at about 500 ms. Shorter waits write more often and can
 create smaller Iceberg files; longer waits combine more records into each
@@ -51,9 +122,9 @@ write.
 
 For Iceberg, each non-empty write can create a table commit and small batches
 can leave small data files. Longer waits coalesce more records into each write;
-scheduled compaction can combine eligible small files later. The runner also
-sends heartbeats while it writes. To check offsets against Kafka, provide
-`fetchOffsetBounds`; the KafkaJS adapter includes
+scheduled compaction can combine eligible small files later. The runner sends
+heartbeats while records are buffered and while it writes. To check offsets
+against Kafka, provide `fetchOffsetBounds`; the KafkaJS adapter includes
 `kafkaJsOffsetBounds(admin)`. Delta Lake writes one transaction marker per
 partition in each batch, so a longer batch wait also reduces the number of
 Delta commits.
@@ -91,6 +162,26 @@ stops with `TABLE_REPLACED` if its table is dropped and created again under
 the same name; restart it to begin a new stream into the new table. Leave
 `delta.setTransactionRetentionDuration` unset so Delta Lake keeps the markers
 needed to recover partitions with no new records.
+
+## Configure Kafka Platform group assignment
+
+Pass Kafka Platform consumer settings through `consumerOptions`. Classic groups
+accept the ordered `partitionAssignmentStrategies` list; its Kafka 4.4 default
+is `['range', 'cooperative-sticky']`. Set only `['cooperative-sticky']` on
+every member to keep retained partitions and release only partitions that move.
+The sticky assignor keeps valid existing partition ownership where possible
+while balancing work after membership changes. The singular
+`partitionAssignmentStrategy` option remains available for a one-assignor
+configuration.
+
+```ts
+await runKafkaClientSink(kafka, sink, {
+  consumerOptions: {
+    groupProtocol: 'classic',
+    partitionAssignmentStrategies: ['cooperative-sticky'],
+  },
+});
+```
 
 For an Iceberg cherry-pick, retain the source snapshot until the destination
 publishes its next Kafka checkpoint. The sink uses the source snapshot to
