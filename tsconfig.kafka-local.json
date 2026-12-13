@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.kafka.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "kafka-platform": ["../kafka-platform/dist/index.d.ts"],
+      "kafka-platform/*": [
+        "../kafka-platform/dist/*/index.d.ts",
+        "../kafka-platform/dist/*.d.ts"
+      ]
+    }
+  }
+}

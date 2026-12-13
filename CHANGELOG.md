@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- Retry temporary destination failures with configurable backoff and retry limits.
+- Start uncheckpointed partitions from Kafka timestamp lookbacks with
+  `initialOffset: 'by_duration:PT15M'`.
+
+### Changed
+
+- Accept `kafka-platform` 0.3.x alongside earlier compatible releases.
+- Pass ordered classic partition assignment strategies through to Kafka
+  Platform consumers.
+- Keep Kafka clients and table adapters as optional peers so applications can
+  choose only the integrations they use.
+
+### Fixed
+
+- Keep KafkaJS consumer groups alive while sparse batches wait in the buffer.
+- Keep timestamp lookbacks consistent across later partition assignments.
+- Surface aborts and unknown commit outcomes instead of automatically retrying.
+
 ## 0.2.0
 
 ### Added
