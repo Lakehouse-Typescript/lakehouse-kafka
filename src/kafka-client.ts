@@ -90,6 +90,7 @@ export interface KafkaClientRebalanceListener {
 export interface KafkaClientNativeConsumerOptions extends KafkaClientConsumerOptions {
   readonly groupId: string;
   readonly autoOffsetReset: 'earliest' | 'latest';
+  readonly enableAutoCommit?: false;
   readonly rebalanceListener: KafkaClientRebalanceListener;
 }
 
@@ -172,12 +173,14 @@ function nativeConsumerOptions(
   // Keep safety-critical fields under the runner's control, even for JavaScript callers.
   delete safeOptions.groupId;
   delete safeOptions.autoOffsetReset;
+  delete safeOptions.enableAutoCommit;
   delete safeOptions.autoCommitIntervalMs;
   delete safeOptions.rebalanceListener;
   return {
     ...(safeOptions as KafkaClientConsumerOptions),
     groupId,
     autoOffsetReset,
+    enableAutoCommit: false,
     rebalanceListener,
   };
 }

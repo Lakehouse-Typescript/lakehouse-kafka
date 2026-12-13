@@ -19,6 +19,7 @@
 ### Fixed
 
 - Keep KafkaJS consumer groups alive while sparse batches wait in the buffer.
+- Disable Kafka Platform auto-commit so group offsets follow durable sink commits.
 - Keep timestamp lookbacks consistent across later partition assignments.
 - Surface aborts and unknown commit outcomes instead of automatically retrying.
 

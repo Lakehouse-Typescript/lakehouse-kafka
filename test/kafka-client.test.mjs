@@ -154,6 +154,7 @@ test('Kafka Platform runner applies async assignment seeks before writing and pr
       groupProtocol: 'classic',
       groupId: 'caller-override',
       autoOffsetReset: 'latest',
+      enableAutoCommit: true,
       autoCommitIntervalMs: 100,
       rebalanceListener: { onPartitionsAssigned: unsafeOverrides },
     },
@@ -163,6 +164,7 @@ test('Kafka Platform runner applies async assignment seeks before writing and pr
   assert.deepEqual(state.subscribedTopics, [source.topic]);
   assert.equal(state.nativeOptions.groupId, source.groupId);
   assert.equal(state.nativeOptions.autoOffsetReset, 'earliest');
+  assert.equal(state.nativeOptions.enableAutoCommit, false);
   assert.equal(Object.hasOwn(state.nativeOptions, 'autoCommitIntervalMs'), false);
   assert.notEqual(state.nativeOptions.rebalanceListener.onPartitionsAssigned, unsafeOverrides);
   assert.deepEqual(state.seeks.map(({ offset }) => offset), [5n]);
