@@ -13,6 +13,10 @@ import type { KafkaHeaderValue, KafkaHeaders, OffsetBounds } from './types.js';
 export interface KafkaPlatformAdminLike {
   readonly topics: {
     fetchOffsetBounds(topic: string): Promise<readonly OffsetBounds[]>;
+    fetchOffsetsAtTimestamp?(topic: string, timestamp: bigint): Promise<readonly {
+      readonly partition: number;
+      readonly offset: bigint;
+    }[]>;
   };
 }
 
@@ -22,8 +26,22 @@ export function kafkaPlatformOffsetBounds(
   return (topic) => admin.topics.fetchOffsetBounds(topic);
 }
 
+export function kafkaPlatformOffsetsAtTimestamp(
+  admin: KafkaPlatformAdminLike,
+): NonNullable<KafkaSinkRunnerOptions['fetchOffsetsAtTimestamp']> {
+  return (topic, timestamp) => {
+    const fetch = admin.topics.fetchOffsetsAtTimestamp;
+    if (!fetch) {
+      throw new TypeError('The Kafka Platform client does not support timestamp offset lookups');
+    }
+    return fetch.call(admin.topics, topic, timestamp);
+  };
+}
+
 export interface KafkaClientConsumerOptions {
   readonly groupProtocol?: 'classic' | 'consumer';
+  readonly partitionAssignmentStrategy?: 'range' | 'roundrobin' | 'sticky' | 'cooperative-sticky';
+  readonly partitionAssignmentStrategies?: readonly ('range' | 'roundrobin' | 'sticky' | 'cooperative-sticky')[];
   readonly groupInstanceId?: string;
   readonly rackId?: string;
   readonly groupRemoteAssignor?: string;
@@ -77,7 +95,7 @@ export interface KafkaClientNativeConsumerOptions extends KafkaClientConsumerOpt
 
 export interface KafkaClientConsumerLike {
   readonly assignment: readonly KafkaClientPartition[];
-  subscribe(topics: readonly string[]): void;
+  subscribe(topics: readonly string[]): void | Promise<void>;
   poll(options?: { readonly signal?: AbortSignal }): Promise<readonly KafkaClientRecord[]>;
   seek(partition: KafkaClientPartition, offset: bigint, leaderEpoch?: number): Promise<void>;
   commit(offsets?: readonly KafkaClientOffsetCommit[]): Promise<void>;
@@ -85,6 +103,7 @@ export interface KafkaClientConsumerLike {
 }
 
 export interface KafkaClientLike {
+  readonly admin?: unknown;
   consumer(options: KafkaClientNativeConsumerOptions): KafkaClientConsumerLike;
 }
 
@@ -190,9 +209,8 @@ class KafkaClientConsumerAdapter implements KafkaSinkConsumerLike {
     // Kafka Platform connects lazily when the first poll starts.
   }
 
-  subscribe(options: { readonly topic: string }): Promise<void> {
-    this.consumer.subscribe([options.topic]);
-    return Promise.resolve();
+  async subscribe(options: { readonly topic: string }): Promise<void> {
+    await this.consumer.subscribe([options.topic]);
   }
 
   on(event: string, listener: NativeListener): this {
@@ -360,6 +378,7 @@ export async function runKafkaClientSink(
   if (options.signal.aborted) return;
   const initialOffset = options.initialOffset ??
     (options.fromBeginning === false ? 'latest' : 'earliest');
+  const nativeAutoOffsetReset = initialOffset === 'earliest' ? 'earliest' : 'latest';
   const adapterHolder: { value?: KafkaClientConsumerAdapter } = {};
   const rebalanceListener: KafkaClientRebalanceListener = {
     onPartitionsRevoked: (partitions) => adapterHolder.value?.onPartitionsRevoked(partitions),
@@ -369,7 +388,7 @@ export async function runKafkaClientSink(
   const consumer = client.consumer(nativeConsumerOptions(
     options.consumerOptions,
     source.groupId,
-    initialOffset,
+    nativeAutoOffsetReset,
     rebalanceListener,
   ));
   const adapter = new KafkaClientConsumerAdapter(consumer, options.signal);
@@ -377,7 +396,20 @@ export async function runKafkaClientSink(
   let runError: unknown;
   let runFailed = false;
   try {
-    await runKafkaSink(adapter, sink, options, source);
+    const adminTopics = (client.admin as {
+      readonly topics?: object;
+    } | undefined)?.topics;
+    const timestampLookup = (adminTopics as {
+      readonly fetchOffsetsAtTimestamp?: NonNullable<KafkaSinkRunnerOptions['fetchOffsetsAtTimestamp']>;
+    } | undefined)?.fetchOffsetsAtTimestamp;
+    const fetchOffsetsAtTimestamp = options.fetchOffsetsAtTimestamp ??
+      (timestampLookup && adminTopics
+        ? (topic: string, timestamp: bigint) => timestampLookup.call(adminTopics, topic, timestamp)
+        : undefined);
+    await runKafkaSink(adapter, sink, {
+      ...options,
+      ...(fetchOffsetsAtTimestamp && { fetchOffsetsAtTimestamp }),
+    }, source);
   } catch (error) {
     runError = error;
     runFailed = true;

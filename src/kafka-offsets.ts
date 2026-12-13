@@ -1,5 +1,6 @@
 import { KafkaLakehouseError } from './errors.js';
 import { lowestNextOffset, offsetBigInt } from './offset-utils.js';
+import type { KafkaSinkInitialOffset } from './kafka-sink-runner.js';
 import type {
   KafkaOffset,
   OffsetBounds,
@@ -29,9 +30,10 @@ export function hasPartitionCheckpoint(
 export function startOffset(
   checkpoints: ReadonlyMap<string, SinkCheckpoint>,
   partition: number,
-  initialOffset: 'earliest' | 'latest',
+  initialOffset: KafkaSinkInitialOffset,
   bounds: readonly OffsetBounds[] | undefined,
   explicitOffset?: KafkaOffset,
+  timestampOffsets?: ReadonlyMap<number, bigint>,
 ): bigint {
   const partitionBounds = bounds?.find(({ partition: value }) => value === partition);
   let fallback = explicitOffset === undefined ? undefined : offsetBigInt(explicitOffset);
@@ -47,6 +49,28 @@ export function startOffset(
     }
     fallback = partitionBounds?.high ?? 0n;
   }
+  const needsInitialPosition = !hasPartitionCheckpoint(checkpoints, partition) ||
+    [...checkpoints.values()].some(({ nextOffsets }) => !nextOffsets.has(partition));
+  if (fallback === undefined && needsInitialPosition && initialOffset.startsWith('by_duration:')) {
+    const timestampOffset = timestampOffsets?.get(partition);
+    if (timestampOffset === undefined) {
+      throw new KafkaLakehouseError(
+        'INVALID_ARGUMENT',
+        `No timestamp offset was resolved for partition ${partition}`,
+      );
+    }
+    if (timestampOffset < 0n) {
+      if (partitionBounds === undefined) {
+        throw new KafkaLakehouseError(
+          'INVALID_ARGUMENT',
+          `Offset bounds are required to start partition ${partition} after its timestamp lookback`,
+        );
+      }
+      fallback = partitionBounds.high;
+    } else {
+      fallback = timestampOffset;
+    }
+  }
   if (fallback === undefined) {
     fallback = partitionBounds?.low ?? 0n;
   }
@@ -56,11 +80,12 @@ export function startOffset(
 export function validateBounds(
   checkpoints: ReadonlyMap<string, SinkCheckpoint>,
   bounds: readonly OffsetBounds[],
-  initialOffset: 'earliest' | 'latest',
+  initialOffset: KafkaSinkInitialOffset,
   initialOffsets?: ReadonlyMap<number, KafkaOffset>,
   checkHighWatermark = true,
   partitions?: ReadonlySet<number>,
   checkLowWatermark = true,
+  timestampOffsets?: ReadonlyMap<number, bigint>,
 ): void {
   for (const bound of bounds) {
     if (partitions && !partitions.has(bound.partition)) {
@@ -72,6 +97,7 @@ export function validateBounds(
       initialOffset,
       bounds,
       initialOffsets?.get(bound.partition),
+      timestampOffsets,
     );
     if (checkLowWatermark && committed < bound.low) {
       throw new KafkaLakehouseError(

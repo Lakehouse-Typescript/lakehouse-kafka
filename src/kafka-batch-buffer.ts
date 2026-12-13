@@ -1,4 +1,9 @@
 import { KafkaLakehouseError } from './errors.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import type {
+  DestinationRetryEvent,
+  ResolvedDestinationRetryOptions,
+} from './destination-retry.js';
 import { offsetBigInt } from './offset-utils.js';
 import { SinkFanoutError, type KafkaLakehouseSink, type FanoutResult } from './coordinator.js';
 import { updateCheckpoints } from './kafka-offsets.js';
@@ -13,6 +18,8 @@ export interface BufferedBatch {
 interface PendingBatch extends BufferedBatch {
   readonly resolve: () => void;
   readonly reject: (error: unknown) => void;
+  heartbeatFailed: boolean;
+  heartbeatFailure: unknown;
 }
 
 interface BatchBufferOptions {
@@ -20,7 +27,9 @@ interface BatchBufferOptions {
   readonly source: () => ResolvedKafkaSource;
   readonly maxWaitMs: number;
   readonly maxRecords: number;
+  readonly destinationRetry: ResolvedDestinationRetryOptions;
   readonly onProgress?: ((result: FanoutResult) => void | Promise<void>) | undefined;
+  readonly onRetry?: ((event: DestinationRetryEvent) => void | Promise<void>) | undefined;
   readonly checkpoints: Map<string, SinkCheckpoint>;
   readonly commitOffsets: (offsets: readonly {
     readonly topic: string;
@@ -34,7 +43,9 @@ export function createBatchBuffer({
   source,
   maxWaitMs,
   maxRecords,
+  destinationRetry,
   onProgress,
+  onRetry,
   checkpoints,
   commitOffsets,
 }: BatchBufferOptions): {
@@ -47,9 +58,55 @@ export function createBatchBuffer({
   let timer: ReturnType<typeof setTimeout> | undefined;
   let activeFlush: Promise<void> | undefined;
   let closedError: unknown;
+  let pendingHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  let pendingHeartbeatInFlight: Promise<void> | undefined;
+
+  const heartbeatEntries = async (entries: readonly PendingBatch[]) => {
+    await Promise.all(entries.map(async (entry) => {
+      const { payload } = entry;
+      if (entry.heartbeatFailed || !payload.isRunning() || payload.isStale()) {
+        return;
+      }
+      try {
+        await payload.heartbeat();
+      } catch (error) {
+        entry.heartbeatFailed = true;
+        entry.heartbeatFailure = error;
+      }
+    }));
+  };
+
+  const startPendingHeartbeat = () => {
+    if (pendingHeartbeatTimer !== undefined || pending.length === 0) {
+      return;
+    }
+    pendingHeartbeatTimer = setInterval(() => {
+      if (pendingHeartbeatInFlight !== undefined) {
+        return;
+      }
+      pendingHeartbeatInFlight = heartbeatEntries(pending)
+        .finally(() => {
+          pendingHeartbeatInFlight = undefined;
+        });
+    }, 1_000);
+  };
+
+  const stopPendingHeartbeat = async () => {
+    if (pendingHeartbeatTimer !== undefined) {
+      clearInterval(pendingHeartbeatTimer);
+      pendingHeartbeatTimer = undefined;
+    }
+    if (pendingHeartbeatInFlight) {
+      await pendingHeartbeatInFlight;
+    }
+  };
 
   const schedule = () => {
-    if (timer !== undefined || maxWaitMs === 0 || pending.length === 0) {
+    if (maxWaitMs === 0 || pending.length === 0) {
+      return;
+    }
+    startPendingHeartbeat();
+    if (timer !== undefined) {
       return;
     }
     timer = setTimeout(() => {
@@ -64,42 +121,74 @@ export function createBatchBuffer({
       for (const entry of entries) entry.resolve();
       return;
     }
+    const failedHeartbeat = ready.find(({ heartbeatFailed }) => heartbeatFailed);
+    if (failedHeartbeat) {
+      for (const entry of ready) entry.reject(failedHeartbeat.heartbeatFailure);
+      for (const entry of entries) {
+        if (!ready.includes(entry)) entry.resolve();
+      }
+      return;
+    }
     try {
       const records = ready.flatMap(({ records: values }) => values);
       const batchSource = source();
       let result: FanoutResult;
-      const heartbeatPayload = ready[0]?.payload;
-      let heartbeatFailed = false;
-      let heartbeatFailure: unknown;
       let heartbeatInFlight: Promise<void> | undefined;
       const heartbeatTimer = setInterval(() => {
-        if (!heartbeatPayload || heartbeatInFlight || heartbeatFailed) {
+        if (heartbeatInFlight !== undefined) {
           return;
         }
-        heartbeatInFlight = heartbeatPayload.heartbeat()
-          .catch((error: unknown) => {
-            heartbeatFailed = true;
-            heartbeatFailure = error;
-          })
+        heartbeatInFlight = heartbeatEntries(ready)
           .finally(() => {
             heartbeatInFlight = undefined;
           });
       }, 1_000);
+      let retries = 0;
+      let backoffMs = destinationRetry.initialBackoffMs;
       try {
-        result = await sink.processBatch(records, { source: batchSource, checkpoints });
-      } catch (error) {
-        if (error instanceof SinkFanoutError) {
-          updateCheckpoints(checkpoints, error.statuses);
+        while (true) {
+          if (closedError !== undefined) {throw closedError;}
+          try {
+            result = await sink.processBatch(records, { source: batchSource, checkpoints });
+            break;
+          } catch (error) {
+            if (error instanceof SinkFanoutError) {
+              updateCheckpoints(checkpoints, error.statuses);
+            }
+            const currentEntries = ready.filter(({ payload }) =>
+              payload.isRunning() && !payload.isStale());
+            const failedHeartbeat = currentEntries.find(({ heartbeatFailed }) => heartbeatFailed);
+            if (closedError !== undefined || currentEntries.length === 0 || failedHeartbeat ||
+              !destinationRetry.shouldRetry(error) ||
+              destinationRetry.maxRetries !== undefined && retries >= destinationRetry.maxRetries) {
+              if (failedHeartbeat) {throw failedHeartbeat.heartbeatFailure;}
+              throw error;
+            }
+            retries += 1;
+            await onRetry?.({ error, retry: retries, delayMs: backoffMs });
+            const retryAt = Date.now() + backoffMs;
+            while (Date.now() < retryAt) {
+              if (closedError !== undefined) {throw closedError;}
+              const stillCurrent = ready.some(({ payload }) =>
+                payload.isRunning() && !payload.isStale());
+              if (!stillCurrent) {throw error;}
+              const heartbeatError = ready.find(({ payload, heartbeatFailed }) =>
+                payload.isRunning() && !payload.isStale() && heartbeatFailed);
+              if (heartbeatError) {throw heartbeatError.heartbeatFailure;}
+              await delay(Math.min(1_000, retryAt - Date.now()));
+            }
+            backoffMs = Math.min(backoffMs * 2, destinationRetry.maxBackoffMs);
+          }
         }
-        throw error;
       } finally {
         clearInterval(heartbeatTimer);
-        if (heartbeatInFlight) {
+        if (heartbeatInFlight !== undefined) {
           await heartbeatInFlight;
         }
       }
-      if (heartbeatFailed) {
-        throw heartbeatFailure;
+      const failedHeartbeat = ready.find(({ heartbeatFailed }) => heartbeatFailed);
+      if (failedHeartbeat) {
+        throw failedHeartbeat.heartbeatFailure;
       }
       updateCheckpoints(checkpoints, result.statuses);
       await onProgress?.(result);
@@ -155,9 +244,10 @@ export function createBatchBuffer({
     if (pending.length === 0) {
       return;
     }
+    const heartbeatStopped = stopPendingHeartbeat();
     const entries = pending.splice(0);
     pendingRecords = 0;
-    activeFlush = flushEntries(entries).finally(() => {
+    activeFlush = heartbeatStopped.then(() => flushEntries(entries)).finally(() => {
       activeFlush = undefined;
       if (pending.length > 0) {
         if (pendingRecords >= maxRecords || maxWaitMs === 0) {
@@ -176,7 +266,7 @@ export function createBatchBuffer({
         return Promise.reject(closedError);
       }
       const promise = new Promise<void>((resolve, reject) => {
-        pending.push({ ...batch, resolve, reject });
+        pending.push({ ...batch, resolve, reject, heartbeatFailed: false, heartbeatFailure: undefined });
       });
       pendingRecords += batch.records.length;
       if (pendingRecords >= maxRecords || maxWaitMs === 0) {
@@ -188,10 +278,15 @@ export function createBatchBuffer({
     },
     flush,
     close(error) {
+      if (closedError !== undefined) {return;}
       closedError = error;
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
+      }
+      if (pendingHeartbeatTimer !== undefined) {
+        clearInterval(pendingHeartbeatTimer);
+        pendingHeartbeatTimer = undefined;
       }
       for (const entry of pending.splice(0)) {
         entry.reject(error);

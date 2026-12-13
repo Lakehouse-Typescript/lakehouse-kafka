@@ -1,5 +1,12 @@
 import { KafkaLakehouseError } from './errors.js';
+import {
+  resolveDestinationRetry,
+  type DestinationRetryEvent,
+  type DestinationRetryOptions,
+  type ResolvedDestinationRetryOptions,
+} from './destination-retry.js';
 import { offsetBigInt } from './checkpoint.js';
+import { offsetPartition } from './offset-utils.js';
 import { SinkFanoutError, type KafkaLakehouseSink, type FanoutResult } from './coordinator.js';
 import { createBatchBuffer } from './kafka-batch-buffer.js';
 import { createKafkaOffsetCommitter } from './kafka-offset-committer.js';
@@ -59,6 +66,84 @@ export const kafkaSinkConsumerEvents = {
   failure: 'sink:failure',
 } as const;
 
+export type KafkaSinkInitialOffset = 'earliest' | 'latest' | `by_duration:${string}`;
+
+const durationPattern = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)(?:[.,](\d{1,9}))?S)?)?$/i;
+
+function initialOffsetTimestamp(initialOffset: KafkaSinkInitialOffset): bigint {
+  const duration = initialOffset.slice('by_duration:'.length);
+  if (duration.length > 128) {
+    throw new KafkaLakehouseError('INVALID_ARGUMENT', 'initialOffset by_duration exceeds the supported length');
+  }
+  const match = durationPattern.exec(duration);
+  if (!match) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      'initialOffset by_duration must use a non-negative ISO-8601 duration such as PT15M or P2DT3H',
+    );
+  }
+  const [, daysValue, hoursValue, minutesValue, secondsValue, fractionValue] = match;
+  const hasDay = daysValue !== undefined;
+  const hasHours = hoursValue !== undefined;
+  const hasMinutes = minutesValue !== undefined;
+  const hasSeconds = secondsValue !== undefined;
+  if ((!hasDay && !hasHours && !hasMinutes && !hasSeconds) ||
+    (/[t]/iu.test(duration) && !hasHours && !hasMinutes && !hasSeconds)) {
+    throw new KafkaLakehouseError('INVALID_ARGUMENT', 'initialOffset by_duration must include a time unit');
+  }
+  const durationNanoseconds = (BigInt(daysValue ?? '0') * 86_400n +
+    BigInt(hoursValue ?? '0') * 3_600n + BigInt(minutesValue ?? '0') * 60n +
+    BigInt(secondsValue ?? '0')) * 1_000_000_000n +
+    BigInt((fractionValue ?? '').padEnd(9, '0') || '0');
+  const durationMilliseconds = durationNanoseconds / 1_000_000n +
+    (durationNanoseconds % 1_000_000n === 0n ? 0n : 1n);
+  const timestamp = BigInt(Date.now()) - durationMilliseconds;
+  if (timestamp < 0n) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      'initialOffset by_duration resolves to a timestamp before the Unix epoch',
+    );
+  }
+  return timestamp;
+}
+
+function timestampOffsetsByPartition(offsets: unknown): Map<number, bigint> {
+  if (!Array.isArray(offsets)) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      'fetchOffsetsAtTimestamp must return an array of partition offsets',
+    );
+  }
+  const result = new Map<number, bigint>();
+  for (const value of offsets) {
+    if (typeof value !== 'object' || value === null) {
+      throw new KafkaLakehouseError(
+        'INVALID_ARGUMENT',
+        'fetchOffsetsAtTimestamp returned an invalid partition offset',
+      );
+    }
+    const entry = value as { readonly partition?: unknown; readonly offset?: unknown };
+    if (typeof entry.partition !== 'number') {
+      throw new KafkaLakehouseError('INVALID_ARGUMENT', 'Timestamp offsets require a valid partition');
+    }
+    offsetPartition(entry.partition);
+    if (typeof entry.offset !== 'bigint' || entry.offset < -1n) {
+      throw new KafkaLakehouseError(
+        'INVALID_ARGUMENT',
+        'Timestamp offsets must be non-negative integers or -1 when no record matches',
+      );
+    }
+    if (result.has(entry.partition)) {
+      throw new KafkaLakehouseError(
+        'INVALID_ARGUMENT',
+        `fetchOffsetsAtTimestamp returned partition ${entry.partition} more than once`,
+      );
+    }
+    result.set(entry.partition, entry.offset);
+  }
+  return result;
+}
+
 export interface KafkaSinkConsumeOptions {
   readonly partitionsConsumedConcurrently?: number;
   readonly eachBatch: (payload: KafkaSinkBatchContext) => Promise<void>;
@@ -81,19 +166,25 @@ export interface KafkaSinkConsumerLike {
 }
 
 export interface KafkaSinkRunnerOptions {
-  readonly initialOffset?: 'earliest' | 'latest';
+  readonly initialOffset?: KafkaSinkInitialOffset;
   /** Explicit starting offsets for selected partitions on a new source. */
   readonly initialOffsets?: ReadonlyMap<number, KafkaOffset>;
   readonly fromBeginning?: boolean;
   readonly signal?: AbortSignal;
   readonly fetchOffsetBounds?: (topic: string) => Promise<readonly OffsetBounds[]>;
+  readonly fetchOffsetsAtTimestamp?: (
+    topic: string,
+    timestamp: bigint,
+  ) => Promise<readonly { readonly partition: number; readonly offset: bigint }[]>;
   readonly offsetBoundsCheckIntervalMs?: number;
   readonly sourceIdentityCheckIntervalMs?: number;
   readonly maxBatchWaitMs?: number;
   readonly maxBufferedRecords?: number;
+  readonly destinationRetry?: DestinationRetryOptions;
   readonly partitionsConsumedConcurrently?: number;
   readonly onProgress?: (result: FanoutResult) => void | Promise<void>;
   readonly onAssignment?: (starts: ReadonlyMap<number, bigint>) => void | Promise<void>;
+  readonly onRetry?: (event: DestinationRetryEvent) => void | Promise<void>;
   readonly onError?: (error: unknown) => void | Promise<void>;
 }
 
@@ -226,12 +317,14 @@ function groupAssignment(event: unknown, topic: string): number[] {
 }
 
 interface ResolvedKafkaSinkRunnerOptions {
-  readonly initialOffset: 'earliest' | 'latest';
+  readonly initialOffset: KafkaSinkInitialOffset;
+  readonly initialTimestamp: bigint | undefined;
   readonly maxBatchWaitMs: number;
   readonly maxBufferedRecords: number;
   readonly offsetBoundsCheckIntervalMs: number;
   readonly sourceIdentityCheckIntervalMs: number;
   readonly partitionsConsumedConcurrently: number;
+  readonly destinationRetry: ResolvedDestinationRetryOptions;
 }
 
 function resolveRunnerOptions(options: KafkaSinkRunnerOptions): ResolvedKafkaSinkRunnerOptions {
@@ -242,6 +335,20 @@ function resolveRunnerOptions(options: KafkaSinkRunnerOptions): ResolvedKafkaSin
   const offsetBoundsCheckIntervalMs = options.offsetBoundsCheckIntervalMs ?? 30_000;
   const sourceIdentityCheckIntervalMs = options.sourceIdentityCheckIntervalMs ?? 0;
   const partitionsConsumedConcurrently = options.partitionsConsumedConcurrently ?? 4;
+  let initialTimestamp: bigint | undefined;
+
+  if (initialOffset !== 'earliest' && initialOffset !== 'latest') {
+    if (typeof initialOffset !== 'string' || !initialOffset.startsWith('by_duration:')) {
+      throw new KafkaLakehouseError('INVALID_ARGUMENT', 'initialOffset must be earliest, latest, or by_duration');
+    }
+    initialTimestamp = initialOffsetTimestamp(initialOffset);
+    if (!options.fetchOffsetsAtTimestamp) {
+      throw new KafkaLakehouseError(
+        'INVALID_ARGUMENT',
+        'initialOffset by_duration requires fetchOffsetsAtTimestamp',
+      );
+    }
+  }
 
   if (!Number.isSafeInteger(maxBatchWaitMs) || maxBatchWaitMs < 0) {
     throw new KafkaLakehouseError('INVALID_ARGUMENT', 'maxBatchWaitMs must be a non-negative integer');
@@ -276,11 +383,13 @@ function resolveRunnerOptions(options: KafkaSinkRunnerOptions): ResolvedKafkaSin
 
   return {
     initialOffset,
+    initialTimestamp,
     maxBatchWaitMs,
     maxBufferedRecords,
     offsetBoundsCheckIntervalMs,
     sourceIdentityCheckIntervalMs,
     partitionsConsumedConcurrently,
+    destinationRetry: resolveDestinationRetry(options.destinationRetry),
   };
 }
 
@@ -317,11 +426,13 @@ export async function runKafkaSink(
   }
   const {
     initialOffset,
+    initialTimestamp,
     maxBatchWaitMs,
     maxBufferedRecords,
     offsetBoundsCheckIntervalMs,
     sourceIdentityCheckIntervalMs,
     partitionsConsumedConcurrently,
+    destinationRetry,
   } = resolveRunnerOptions(options);
   let source: ResolvedKafkaSource = resolvedSource ?? await sink.resolveSource();
   if (options.signal?.aborted) {
@@ -363,22 +474,69 @@ export async function runKafkaSink(
     const initialCheckpoints = await sink.checkpoints(source);
     const currentCheckpoints = new Map(initialCheckpoints);
     let currentBounds: readonly OffsetBounds[] | undefined;
+    const initialTimestampOffsets = new Map<number, bigint>();
     let boundsRefreshedAt = 0;
     let pendingBoundsRequest: {
       readonly promise: Promise<readonly OffsetBounds[]>;
       readonly checkpoints: ReadonlyMap<string, SinkCheckpoint>;
     } | undefined;
+    const resolveTimestampOffsets = (
+      assignedPartitions: readonly number[],
+      bounds: readonly OffsetBounds[] | undefined,
+    ): void => {
+      if (!initialOffset.startsWith('by_duration:')) {
+        return;
+      }
+      for (const partition of assignedPartitions) {
+        const timestampOffset = initialTimestampOffsets.get(partition);
+        if (timestampOffset === undefined || timestampOffset >= 0n) {
+          continue;
+        }
+        const endOffset = bounds?.find((bound) => bound.partition === partition)?.high;
+        if (endOffset === undefined) {
+          throw new KafkaLakehouseError(
+            'INVALID_ARGUMENT',
+            `Offset bounds are required to start partition ${partition} after its timestamp lookback`,
+          );
+        }
+        initialTimestampOffsets.set(partition, endOffset);
+      }
+    };
     const getBounds = async (
       force: boolean,
       assignedPartitions: readonly number[],
     ): Promise<readonly OffsetBounds[] | undefined> => {
+      const partitionScope = new Set(assignedPartitions);
+      if (initialOffset.startsWith('by_duration:')) {
+        const missingOffsets = assignedPartitions.filter((partition) =>
+          !initialTimestampOffsets.has(partition) &&
+          options.initialOffsets?.has(partition) !== true &&
+          (!hasPartitionCheckpoint(currentCheckpoints, partition) ||
+            [...currentCheckpoints.values()].some(({ nextOffsets }) => !nextOffsets.has(partition))));
+        if (missingOffsets.length > 0) {
+          const offsets = timestampOffsetsByPartition(
+            await options.fetchOffsetsAtTimestamp!(source.topic, initialTimestamp!),
+          );
+          for (const partition of missingOffsets) {
+            const offset = offsets.get(partition);
+            if (offset === undefined) {
+              throw new KafkaLakehouseError(
+                'INVALID_ARGUMENT',
+                `Timestamp lookup omitted partition ${partition}`,
+              );
+            }
+            initialTimestampOffsets.set(partition, offset);
+          }
+        }
+      }
       if (!options.fetchOffsetBounds) {
+        resolveTimestampOffsets(assignedPartitions, undefined);
         return undefined;
       }
-      const partitionScope = new Set(assignedPartitions);
       const fresh = currentBounds !== undefined &&
         Date.now() - boundsRefreshedAt < offsetBoundsCheckIntervalMs;
       if (!force && fresh) {
+        resolveTimestampOffsets(assignedPartitions, currentBounds);
         validateBounds(
           currentCheckpoints,
           currentBounds!,
@@ -386,6 +544,8 @@ export async function runKafkaSink(
           options.initialOffsets,
           false,
           partitionScope,
+          true,
+          initialTimestampOffsets,
         );
         return currentBounds;
       }
@@ -400,6 +560,7 @@ export async function runKafkaSink(
           boundsRefreshedAt = Date.now();
           pendingBoundsRequest = undefined;
         }
+        resolveTimestampOffsets(assignedPartitions, bounds);
         // Low watermarks only move forward, so compare them with current sink
         // progress. High watermarks may be stale while the request is in flight.
         validateBounds(
@@ -409,6 +570,8 @@ export async function runKafkaSink(
           options.initialOffsets,
           false,
           partitionScope,
+          true,
+          initialTimestampOffsets,
         );
         validateBounds(
           request.checkpoints,
@@ -418,6 +581,7 @@ export async function runKafkaSink(
           true,
           partitionScope,
           false,
+          initialTimestampOffsets,
         );
         return bounds;
       } catch (error) {
@@ -440,6 +604,7 @@ export async function runKafkaSink(
           initialOffset,
           bounds,
           options.initialOffsets?.get(partition),
+          initialTimestampOffsets,
         );
         partitionProgress.assign(partition, safeStart);
         consumer.seek({ topic: source.topic, partition, offset: safeStart.toString() });
@@ -457,12 +622,22 @@ export async function runKafkaSink(
       source: () => source,
       maxWaitMs: maxBatchWaitMs,
       maxRecords: maxBufferedRecords,
+      destinationRetry,
       checkpoints: currentCheckpoints,
       commitOffsets: (offsets) => offsetCommitter.commit(offsets),
       onProgress: options.onProgress
         ? async (result) => {
           try {
             await options.onProgress!(result);
+          } catch (error) {
+            void notifyError(error);
+          }
+        }
+        : undefined,
+      onRetry: options.onRetry
+        ? async (event) => {
+          try {
+            await options.onRetry!(event);
           } catch (error) {
             void notifyError(error);
           }
@@ -669,6 +844,7 @@ export async function runKafkaSink(
               initialOffset,
               bounds,
               options.initialOffsets?.get(batch.partition),
+              initialTimestampOffsets,
             );
           const safeStart = partitionHasCheckpoint
             ? minimumCheckpoint(currentCheckpoints, batch.partition, assignedStart)
@@ -745,6 +921,7 @@ export async function runKafkaSink(
     await notifyError(error);
     throw error;
   } finally {
+    batchBuffer?.close(options.signal?.reason ?? new Error('Kafka lakehouse sink runner stopped'));
     const cleanupActions: CleanupAction[] = [];
     if (managedConsumer) {
       cleanupActions.push(() => consumer.stop?.());

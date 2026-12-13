@@ -1,4 +1,5 @@
 export { KafkaLakehouseError } from './errors.js';
+export type { DestinationRetryEvent, DestinationRetryOptions } from './destination-retry.js';
 export { IcebergSinkAdapter } from './iceberg-sink.js';
 export type { IcebergSinkOptions } from './iceberg-sink.js';
 export { DeltaSinkAdapter } from './delta-sink.js';
@@ -10,14 +11,14 @@ export type {
   PoisonBatchFailure,
   SinkProgress,
 } from './coordinator.js';
-export { kafkaJsOffsetBounds, runKafkaJsSink } from './kafka-js.js';
+export { kafkaJsOffsetBounds, kafkaJsOffsetsAtTimestamp, runKafkaJsSink } from './kafka-js.js';
 export type {
   KafkaJsAdminLike,
   KafkaJsConsumerLike,
   KafkaJsRunnerOptions,
   KafkaJsTopicOffsetLike,
 } from './kafka-js.js';
-export { kafkaPlatformOffsetBounds, runKafkaClientSink } from './kafka-client.js';
+export { kafkaPlatformOffsetBounds, kafkaPlatformOffsetsAtTimestamp, runKafkaClientSink } from './kafka-client.js';
 export type { KafkaPlatformAdminLike } from './kafka-client.js';
 export type {
   KafkaClientConsumerLike,
@@ -31,6 +32,7 @@ export type {
   KafkaClientRebalanceListener,
   KafkaClientRunnerOptions,
 } from './kafka-client.js';
+export type { KafkaSinkInitialOffset, KafkaSinkRunnerOptions } from './kafka-sink-runner.js';
 export type {
   CommitResult,
   DeltaTableLike,

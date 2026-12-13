@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KafkaLakehouseSink, kafkaPlatformOffsetBounds, runKafkaClientSink } from '../dist/index.js';
+import {
+  KafkaLakehouseSink,
+  kafkaPlatformOffsetBounds,
+  kafkaPlatformOffsetsAtTimestamp,
+  runKafkaClientSink,
+} from '../dist/index.js';
 
 const source = {
   topic: 'orders',
@@ -363,4 +368,65 @@ test('Kafka Platform offset bounds helper adapts admin results', async () => {
     { partition: 1, low: 8n, high: 13n },
   ]);
   assert.deepEqual(calls, ['orders']);
+});
+
+test('Kafka Platform timestamp helper uses the admin topics receiver', async () => {
+  const calls = [];
+  const topics = {
+    async fetchOffsetsAtTimestamp(topic, timestamp) {
+      calls.push({ topic, timestamp, receiver: this });
+      return [{ partition: 1, offset: 12n }];
+    },
+  };
+  const fetchOffsetsAtTimestamp = kafkaPlatformOffsetsAtTimestamp({
+    topics,
+  });
+  assert.deepEqual(await fetchOffsetsAtTimestamp('orders', 123n), [
+    { partition: 1, offset: 12n },
+  ]);
+  assert.equal(calls[0].topic, 'orders');
+  assert.equal(calls[0].timestamp, 123n);
+  assert.equal(calls[0].receiver, topics);
+  assert.throws(() => kafkaPlatformOffsetsAtTimestamp({ topics: {} })('orders', 123n),
+    /does not support timestamp offset lookups/u);
+});
+
+test('Kafka Platform runner gets timestamp lookbacks from its admin client', async () => {
+  const observed = [];
+  const calls = [];
+  const { client, state } = makeNativeClient({ records: [{
+    topic: source.topic,
+    partition: 0,
+    offset: 5n,
+    timestamp: 1_700_000_000_000n,
+    key: null,
+    value: Uint8Array.of(2),
+    headers: [],
+  }] });
+  client.admin = {
+    topics: {
+      async fetchOffsetsAtTimestamp(topic, timestamp) {
+        calls.push({ topic, timestamp });
+        return [{ partition: 0, offset: 5n }];
+      },
+    },
+  };
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  const run = runKafkaClientSink(client, makeSink(observed), {
+    signal: controller.signal,
+    initialOffset: 'by_duration:PT15M',
+    maxBatchWaitMs: 0,
+  });
+
+  await state.committed.promise;
+  controller.abort();
+  await run;
+
+  assert.deepEqual(state.seeks.map(({ offset }) => offset), [5n]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].topic, source.topic);
+  assert.ok(calls[0].timestamp >= BigInt(startedAt - 15 * 60_000));
+  assert.ok(calls[0].timestamp <= BigInt(Date.now() - 15 * 60_000));
+  assert.equal(observed.length, 1);
 });

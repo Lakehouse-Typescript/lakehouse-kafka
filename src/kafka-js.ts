@@ -73,6 +73,10 @@ export interface KafkaJsTopicOffsetLike {
 
 export interface KafkaJsAdminLike {
   fetchTopicOffsets(topic: string): Promise<readonly KafkaJsTopicOffsetLike[]>;
+  fetchTopicOffsetsByTimestamp?(topic: string, timestamp: number): Promise<readonly {
+    readonly partition: number;
+    readonly offset: string;
+  }[]>;
 }
 
 export type KafkaJsRunnerOptions = KafkaSinkRunnerOptions;
@@ -219,4 +223,30 @@ export function kafkaJsOffsetBounds(
     low: offsetBigInt(value.low ?? '0'),
     high: offsetBigInt(value.high ?? value.offset),
   }));
+}
+
+export function kafkaJsOffsetsAtTimestamp(
+  admin: KafkaJsAdminLike,
+): NonNullable<KafkaSinkRunnerOptions['fetchOffsetsAtTimestamp']> {
+  return async (topic, timestamp) => {
+    const fetch = admin.fetchTopicOffsetsByTimestamp;
+    if (!fetch) {
+      throw new TypeError('The KafkaJS admin client does not support timestamp offset lookups');
+    }
+    if (typeof timestamp !== 'bigint' || timestamp < 0n ||
+      timestamp > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new KafkaLakehouseError(
+        'INVALID_ARGUMENT',
+        'Timestamp must be a non-negative safe integer number of milliseconds',
+      );
+    }
+    const offsets = await fetch.call(admin, topic, Number(timestamp));
+    return offsets.map(({ partition, offset }) => {
+      if (!Number.isSafeInteger(partition) || partition < 0 ||
+        typeof offset !== 'string' || !/^(?:-1|\d+)$/u.test(offset)) {
+        throw new KafkaLakehouseError('INVALID_ARGUMENT', `Invalid timestamp offset: ${offset}`);
+      }
+      return { partition, offset: BigInt(offset) };
+    });
+  };
 }

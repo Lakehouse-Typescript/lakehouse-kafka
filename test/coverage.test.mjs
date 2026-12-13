@@ -38,10 +38,11 @@ import {
 import { KafkaPartitionProgress } from '../dist/kafka-partition-progress.js';
 import { createKafkaOffsetCommitter } from '../dist/kafka-offset-committer.js';
 import { createBatchBuffer } from '../dist/kafka-batch-buffer.js';
+import { resolveDestinationRetry } from '../dist/destination-retry.js';
 import { isCommitConflict, normalizeWriterEpoch, TopicIdentityResetGuard } from '../dist/sink-utils.js';
 import { DeltaSinkAdapter } from '../dist/delta-sink.js';
 import { IcebergSinkAdapter } from '../dist/iceberg-sink.js';
-import { kafkaJsOffsetBounds, runKafkaJsSink } from '../dist/kafka-js.js';
+import { kafkaJsOffsetBounds, kafkaJsOffsetsAtTimestamp, runKafkaJsSink } from '../dist/kafka-js.js';
 import {
   batchOffsetRanges,
   indexOffsetRanges,
@@ -52,6 +53,7 @@ import {
 import { SKIPPED_ROW } from '../dist/skipped-row.js';
 
 const sourceInput = { topic: 'orders', groupId: 'orders-group', topicIdentity: 'incarnation-1' };
+const noDestinationRetry = resolveDestinationRetry({ maxRetries: 0 });
 
 function record(partition = 0, offset = '0', topic = 'orders', value = `v-${partition}-${offset}`) {
   return { topic, partition, offset, value };
@@ -491,6 +493,12 @@ test('offset helpers cover checkpoint, bounds, and replacement branches', () => 
   assert.equal(startOffset(new Map(), 3, 'earliest', [{ partition: 3, low: 20n, high: 30n }]), 20n);
   assert.equal(startOffset(new Map(), 3, 'latest', [{ partition: 3, low: 20n, high: 30n }]), 30n);
   assert.equal(startOffset(new Map(), 3, 'latest', undefined, 8), 8n);
+  assert.equal(startOffset(new Map(), 3, 'by_duration:PT15M', undefined, undefined,
+    new Map([[3, 8n]])), 8n);
+  assert.equal(startOffset(new Map(), 3, 'by_duration:PT15M',
+    [{ partition: 3, low: 0n, high: 30n }], undefined, new Map([[3, -1n]])), 30n);
+  assert.equal(startOffset(checkpoints, 0, 'by_duration:PT15M', undefined, undefined,
+    new Map([[0, 5n]])), 10n);
   assert.equal(startOffset(new Map(), 3, 'earliest'), 0n);
   assert.equal(startOffset(checkpoints, 0, 'latest', [{ partition: 0, low: 0n, high: 14n }]), 10n);
   assert.equal(startOffset(checkpoints, 0, 'latest'), 10n);
@@ -1420,6 +1428,7 @@ test('batch buffer flushes durable records and ignores stale entries', async () 
     source: () => ({ topic: 'orders' }),
     maxWaitMs: 0,
     maxRecords: 10,
+    destinationRetry: noDestinationRetry,
     checkpoints,
     commitOffsets: async (offsets) => { committed.push(offsets); },
     onProgress: async () => {},
@@ -1441,6 +1450,7 @@ test('batch buffer reports missing durability, sink failures, and heartbeat erro
   const insufficient = createBatchBuffer({
     sink: { async processBatch() { return { statuses: new Map(), safeOffsets: new Map() }; } },
     source: () => ({ topic: 'orders' }), maxWaitMs: 0, maxRecords: 1,
+    destinationRetry: noDestinationRetry,
     checkpoints: new Map(), commitOffsets: async () => {},
   });
   await assert.rejects(insufficient.enqueue({ payload, records: [record()] }),
@@ -1451,6 +1461,7 @@ test('batch buffer reports missing durability, sink failures, and heartbeat erro
   const failing = createBatchBuffer({
     sink: { async processBatch() { throw fanout; } },
     source: () => ({ topic: 'orders' }), maxWaitMs: 0, maxRecords: 1,
+    destinationRetry: noDestinationRetry,
     checkpoints: new Map(), commitOffsets: async () => {},
   });
   await assert.rejects(failing.enqueue({ payload: batchPayload(), records: [record()] }),
@@ -1466,6 +1477,7 @@ test('batch buffer reports missing durability, sink failures, and heartbeat erro
     const heartbeated = createBatchBuffer({
       sink: { async processBatch() { tick(); return bufferResult(0n); } },
       source: () => ({ topic: 'orders' }), maxWaitMs: 0, maxRecords: 1,
+      destinationRetry: noDestinationRetry,
       checkpoints: new Map(), commitOffsets: async () => {},
     });
     await assert.rejects(heartbeated.enqueue({
@@ -1479,6 +1491,7 @@ test('batch buffer reports missing durability, sink failures, and heartbeat erro
     const healthyHeartbeat = createBatchBuffer({
       sink: { async processBatch() { tick(); tick(); resolveHeartbeat(); return bufferResult(0n); } },
       source: () => ({ topic: 'orders' }), maxWaitMs: 0, maxRecords: 1,
+      destinationRetry: noDestinationRetry,
       checkpoints: new Map(), commitOffsets: async () => {},
     });
     await healthyHeartbeat.enqueue({
@@ -1505,6 +1518,7 @@ test('batch buffer serializes overlapping flushes and rejects queued work on clo
       },
     },
     source: () => ({ topic: 'orders' }), maxWaitMs: 100, maxRecords: 4,
+    destinationRetry: noDestinationRetry,
     checkpoints: new Map(), commitOffsets: async () => {},
   });
   const firstEntry = buffer.enqueue({ payload: batchPayload(), records: [record()] });
@@ -1517,6 +1531,7 @@ test('batch buffer serializes overlapping flushes and rejects queued work on clo
   const pending = createBatchBuffer({
     sink: { async processBatch() { return bufferResult(); } },
     source: () => ({ topic: 'orders' }), maxWaitMs: 1000, maxRecords: 10,
+    destinationRetry: noDestinationRetry,
     checkpoints: new Map(), commitOffsets: async () => {},
   });
   const queued = pending.enqueue({ payload: batchPayload(), records: [record()] });
@@ -1531,6 +1546,7 @@ test('batch buffer commits the highest safe offset for duplicate partition entri
     source: () => ({ topic: 'orders' }),
     maxWaitMs: 1000,
     maxRecords: 2,
+    destinationRetry: noDestinationRetry,
     checkpoints: new Map(),
     commitOffsets: async (offsets) => { commits.push(offsets); },
   });
@@ -1539,6 +1555,39 @@ test('batch buffer commits the highest safe offset for duplicate partition entri
     buffer.enqueue({ payload: batchPayload('1'), records: [record(0, '1')] }),
   ]);
   assert.deepEqual(commits, [[{ topic: 'orders', partition: 0, offset: '2' }]]);
+  buffer.close(new Error('closed'));
+});
+
+test('batch buffer retries temporary destination failures with bounded backoff', async () => {
+  const retryError = Object.assign(new Error('destination temporarily unavailable'), { status: 503 });
+  const retries = [];
+  let calls = 0;
+  const buffer = createBatchBuffer({
+    sink: {
+      async processBatch() {
+        calls += 1;
+        if (calls === 1) throw retryError;
+        return bufferResult(0n);
+      },
+    },
+    source: () => ({ topic: 'orders' }),
+    maxWaitMs: 0,
+    maxRecords: 1,
+    destinationRetry: resolveDestinationRetry({
+      initialBackoffMs: 1,
+      maxBackoffMs: 1,
+      maxRetries: 1,
+    }),
+    onRetry: (event) => { retries.push(event); },
+    checkpoints: new Map(),
+    commitOffsets: async () => {},
+  });
+
+  await buffer.enqueue({ payload: batchPayload(), records: [record()] });
+  assert.equal(calls, 2);
+  assert.deepEqual(retries.map(({ error, retry, delayMs }) => ({ error, retry, delayMs })), [
+    { error: retryError, retry: 1, delayMs: 1 },
+  ]);
   buffer.close(new Error('closed'));
 });
 
@@ -1552,6 +1601,9 @@ test('KafkaJS runner validates startup options and maps Kafka offset bounds', as
     { offsetBoundsCheckIntervalMs: 0 },
     { sourceIdentityCheckIntervalMs: -1 },
     { partitionsConsumedConcurrently: 0 },
+    { initialOffset: 'by_duration:PT' },
+    { initialOffset: 'by_duration:PT15M' },
+    { initialOffset: 'by_duration:PT15M', fetchOffsetsAtTimestamp: null },
     { initialOffsets: new Map([[-1, 0n]]) },
     { initialOffsets: new Map([[0, -1n]]) },
   ];
@@ -1592,6 +1644,106 @@ test('KafkaJS runner validates startup options and maps Kafka offset bounds', as
     { partition: 0, low: 0n, high: 8n },
     { partition: 1, low: 2n, high: 7n },
   ]);
+
+  const timestampLookups = [];
+  const timestampOffsets = kafkaJsOffsetsAtTimestamp({
+    async fetchTopicOffsetsByTimestamp(topic, timestamp) {
+      timestampLookups.push({ topic, timestamp });
+      return [{ partition: 0, offset: '-1' }];
+    },
+  });
+  assert.deepEqual(await timestampOffsets('orders', 123n), [{ partition: 0, offset: -1n }]);
+  assert.deepEqual(timestampLookups, [{ topic: 'orders', timestamp: 123 }]);
+  await assert.rejects(timestampOffsets('orders', -1n), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(kafkaJsOffsetsAtTimestamp({
+    async fetchTopicOffsetsByTimestamp() { return [{ partition: 0, offset: '-2' }]; },
+  })('orders', 123n), { code: 'INVALID_ARGUMENT' });
+});
+
+test('KafkaJS runner seeks new partitions to timestamp lookbacks and falls back to the end', async () => {
+  const consumer = new RunnerConsumer({ events: { GROUP_JOIN: 'join' } });
+  consumer.stop = undefined;
+  consumer.runImpl = async ({ eachBatch }) => {
+    await consumer.emit('join', { payload: { memberAssignment: { orders: [0] } } });
+    await eachBatch(eachBatchPayload({ offset: '5', fetchedOffset: '5' }));
+  };
+  let timestamp;
+  const startedAt = Date.now();
+  await runKafkaJsSink(consumer, runnerSink(), {
+    maxBatchWaitMs: 0,
+    initialOffset: 'by_duration:PT15M',
+    fetchOffsetsAtTimestamp: async (topic, value) => {
+      assert.equal(topic, 'orders');
+      timestamp = value;
+      return [{ partition: 0, offset: 5n }];
+    },
+    fetchOffsetBounds: async () => [{ partition: 0, low: 0n, high: 10n }],
+  });
+  assert.deepEqual(consumer.seeks, [{ topic: 'orders', partition: 0, offset: '5' }]);
+  assert.ok(timestamp >= BigInt(startedAt - 15 * 60_000));
+  assert.ok(timestamp <= BigInt(Date.now() - 15 * 60_000));
+
+  const noMatch = new RunnerConsumer({ events: { GROUP_JOIN: 'join' } });
+  noMatch.stop = undefined;
+  noMatch.runImpl = async ({ eachBatch }) => {
+    await noMatch.emit('join', { payload: { memberAssignment: { orders: [0] } } });
+    await eachBatch(eachBatchPayload({ offset: '10', fetchedOffset: '10' }));
+  };
+  await runKafkaJsSink(noMatch, runnerSink(), {
+    maxBatchWaitMs: 0,
+    initialOffset: 'by_duration:PT15M',
+    fetchOffsetsAtTimestamp: async () => [{ partition: 0, offset: -1n }],
+    fetchOffsetBounds: async () => [{ partition: 0, low: 0n, high: 10n }],
+  });
+  assert.deepEqual(noMatch.seeks, [{ topic: 'orders', partition: 0, offset: '10' }]);
+
+  const invalidLookup = new RunnerConsumer({ events: { GROUP_JOIN: 'join' } });
+  invalidLookup.stop = undefined;
+  invalidLookup.runImpl = async ({ eachBatch }) => {
+    await invalidLookup.emit('join', { payload: { memberAssignment: { orders: [0] } } });
+    await eachBatch(eachBatchPayload({ offset: '0', fetchedOffset: '0' }));
+  };
+  await assert.rejects(runKafkaJsSink(invalidLookup, runnerSink(), {
+    initialOffset: 'by_duration:PT15M',
+    fetchOffsetsAtTimestamp: async () => [{ partition: 0, offset: -2n }],
+  }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('KafkaJS runner uses one timestamp cutoff across later partition assignments', async () => {
+  const originalNow = Date.now;
+  let now = originalNow();
+  Date.now = () => now;
+  try {
+    const consumer = new RunnerConsumer({ events: { GROUP_JOIN: 'join' } });
+    consumer.stop = undefined;
+    const lookups = [];
+    consumer.runImpl = async ({ eachBatch }) => {
+      await consumer.emit('join', { payload: { memberAssignment: { orders: [0] } } });
+      now += 60_000;
+      await consumer.emit('join', { payload: { memberAssignment: { orders: [1] } } });
+      await eachBatch(eachBatchPayload({ partition: 1, offset: '5', fetchedOffset: '5' }));
+    };
+
+    await runKafkaJsSink(consumer, runnerSink(), {
+      maxBatchWaitMs: 0,
+      initialOffset: 'by_duration:PT15M',
+      fetchOffsetsAtTimestamp: async (topic, timestamp) => {
+        lookups.push({ topic, timestamp });
+        return [{ partition: lookups.length === 1 ? 0 : 1, offset: 5n }];
+      },
+    });
+
+    assert.equal(lookups.length, 2);
+    assert.equal(lookups[0].topic, 'orders');
+    assert.equal(lookups[1].topic, 'orders');
+    assert.equal(lookups[0].timestamp, lookups[1].timestamp);
+    assert.deepEqual(consumer.seeks.map(({ partition, offset }) => [partition, offset]), [
+      [0, '5'],
+      [1, '5'],
+    ]);
+  } finally {
+    Date.now = originalNow;
+  }
 });
 
 test('KafkaJS runner processes records without listener events and reports callback failures', async () => {
