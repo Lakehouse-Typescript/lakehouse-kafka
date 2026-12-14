@@ -47,11 +47,13 @@ export interface KafkaClientConsumerOptions {
   readonly groupRemoteAssignor?: string;
   readonly sessionTimeoutMs?: number;
   readonly rebalanceTimeoutMs?: number;
+  readonly maxPollIntervalMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly fetchMaxWaitMs?: number;
   readonly fetchMinBytes?: number;
   readonly fetchMaxBytes?: number;
   readonly partitionFetchMaxBytes?: number;
+  readonly maxPollRecords?: number;
   readonly isolationLevel?: 'read_uncommitted' | 'read_committed';
 }
 

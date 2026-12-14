@@ -172,7 +172,27 @@ every member to keep retained partitions and release only partitions that move.
 The sticky assignor keeps valid existing partition ownership where possible
 while balancing work after membership changes. The singular
 `partitionAssignmentStrategy` option remains available for a one-assignor
-configuration.
+configuration. Set `consumerOptions.rackId` with the classic protocol to guide
+Range, Sticky, and Cooperative Sticky placement toward matching broker racks.
+Range keeps co-partitioned topics aligned while sticky placement balances
+work across the group. With `groupProtocol: 'consumer'`, Kafka Platform also
+uses `rackId` for broker-side `uniform` and `range` assignment when
+`group.consumer.rack.aware.assignment.enable=true` is set on each broker; the
+broker setting defaults to `false`. Configure each broker's `broker.rack` to
+match member rack IDs. The consumer also sends `rackId` in Fetch v11 and later
+and follows broker-preferred read replicas when the broker's rack-aware replica
+selector is enabled.
+
+`maxPollIntervalMs` defaults to five minutes and bounds the time between
+consumer polls during table writes. Increase it for batches that take longer;
+static members pause heartbeats at expiry and Kafka manages their session
+gracefully.
+
+`maxPollRecords` defaults to `500`, matching Kafka's `max.poll.records`. It
+sets the maximum number of records returned in one poll across assigned
+partitions. Kafka Platform retains fetched records for later polls, keeping the
+sink's input batches predictable while its `maxBufferedRecords` setting controls
+how many records the runner holds before writing.
 
 ```ts
 await runKafkaClientSink(kafka, sink, {
