@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 — 2026-12-21
+
+### Added
+
+- Export stable sink error codes and write outcomes for application handling.
+- Add Arrow exchange scenarios for Iceberg-to-Delta table writes.
+
+### Improved
+
+- Coordinate partition retries and destination writes with explicit commit
+  outcomes.
+- Keep optional Kafka and lakehouse integration dependencies compatible with
+  later releases.
+
 ## 0.3.0
 
 ### Added
