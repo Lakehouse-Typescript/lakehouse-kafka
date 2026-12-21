@@ -62,6 +62,7 @@ await runKafkaJsSink(consumer, sink, {
 | --- | --- |
 | `maxBatchWaitMs` | Maximum time to wait before writing a batch. The default is 60 seconds. A lower value writes sooner and creates commits more often. |
 | `maxBufferedRecords` | Target number of buffered records. The default is 5,000; one Kafka batch can be larger. |
+| `mappingConcurrency` | Maximum simultaneous record mappings across sinks. Set it in `KafkaLakehouseSink` options. The default is 64. |
 | `destinationRetry` | Retry temporary destination failures with exponential backoff. Retries continue until shutdown by default; set `maxRetries` to limit them. |
 | `onProgress`, `onAssignment`, `onRetry`, `onError` | Receive progress, partition assignment, retry, and error updates. Callback errors go to `onError`. |
 | `onPoisonBatch` | Called when mapping or writing fails. For mapping failures, `records` contains each failed topic, partition, and offset once; `batchRecords` contains the full pending batch. Save `records` to a dead-letter store, then return `'skip'` to advance past those records in every sink while writing the good rows. Return `'retry'` to try the batch again. For a sink write failure, `records` contains the full pending batch because the failed rows cannot be identified individually. |
@@ -111,9 +112,14 @@ await runKafkaJsSink(consumer, sink, {
 });
 ```
 
-An unknown commit result goes to error handling instead of being retried,
-including when a custom `shouldRetry` function is set. The next run can recover
-from the durable table checkpoint before writing again.
+Unknown commit and file-write results go to error handling, including when a
+custom `shouldRetry` function is set. Check the durable table checkpoint and
+storage state before restarting. A new run uses the checkpoint to resume.
+The poison-batch callback handles mapping failures and writes with known
+outcomes.
+
+Use `getSinkErrorCode` from `lakehouse-kafka/errors` to read a typed sink
+code across package boundaries.
 
 The timer starts when the first Kafka batch is buffered, so this caps the wait
 for a sparse batch at about 500 ms. Shorter waits write more often and can
@@ -140,6 +146,13 @@ The KafkaJS runner retries group offset commits with exponential backoff, from
 250 ms up to 5 seconds. If a Kafka Platform run exits on a consumer error,
 start a new run to resume. Both runners use durable table checkpoints as the
 recovery position when Kafka has not accepted a group offset commit.
+
+Kafka can wait for the previous consumer's session to expire after a crash.
+To tune recovery time with Kafka Platform, pass
+`consumerOptions: { sessionTimeoutMs: 10000, heartbeatIntervalMs: 3000 }` to
+`runKafkaClientSink`. For KafkaJS, set `sessionTimeout` and
+`heartbeatInterval` when creating the consumer. Choose values within the
+broker's session timeout limits and leave room for normal processing delays.
 
 ## Keep source settings stable
 

@@ -2,16 +2,18 @@
 
 This guide runs a local Kafka broker, an Iceberg REST catalog, and a Node.js
 consumer that writes each Kafka record to Iceberg and Delta Lake. Use Node.js
-24 or later for the Delta package.
+22.15 or later for both table packages.
 
 ## Start the local services
 
 From the OpenSource workspace root, choose the host directory that will hold
-the catalog database and Iceberg warehouse, then start the local stack:
+the catalog database and Iceberg warehouse, then start the local stack. Use the
+same token in each terminal. For a deployment, generate a random token with
+`openssl rand -hex 32` and store it securely:
 
 ```sh
 export LAKEHOUSE_LOCAL_DATA="$PWD/iceberg-catalog/.local-stack"
-export ICEBERG_BEARER_TOKEN=local-lakehouse-token
+export ICEBERG_BEARER_TOKEN=local-lakehouse-token-example-32-bytes
 mkdir -p "$LAKEHOUSE_LOCAL_DATA"
 docker compose -f iceberg-catalog/compose.local-stack.yaml up --build -d
 ```
@@ -95,7 +97,7 @@ await DeltaTable.create(
 ```
 
 ```sh
-export ICEBERG_BEARER_TOKEN=local-lakehouse-token
+export ICEBERG_BEARER_TOKEN=local-lakehouse-token-example-32-bytes
 node setup.mjs
 ```
 
@@ -224,7 +226,7 @@ try {
 ```
 
 ```sh
-export ICEBERG_BEARER_TOKEN=local-lakehouse-token
+export ICEBERG_BEARER_TOKEN=local-lakehouse-token-example-32-bytes
 node sink-orders.mjs
 ```
 
@@ -236,3 +238,37 @@ The sink commits table checkpoints before it commits Kafka group offsets, so
 restarting `sink-orders.mjs` resumes from the saved table positions. Keep the
 warehouse and Delta directory between runs; use fresh directories for a
 separate local stream.
+
+## Exercise Arrow exchange endurance
+
+With the sibling Iceberg and Delta packages built, run the local Arrow soak:
+
+```sh
+npm run test:soak:arrow
+```
+
+The run writes 1,024 source rows in 128-row Arrow batches. It measures both
+repeated writes to short-lived Delta tables and a growing table that retains
+each commit. The growing-table report includes Parquet and transaction-log file
+counts and byte totals. Memory samples follow garbage collection.
+
+Set `LAKEHOUSE_ARROW_SOAK_ITERATIONS` to choose the growing-table commit count.
+`LAKEHOUSE_ARROW_SOAK_BOUNDED_ITERATIONS` sets the fixed-size repetition count
+and defaults to the growing-table count. The output includes package versions,
+completed iterations, memory samples, and diagnostic details.
+
+## Verify broker recovery
+
+With the sibling Iceberg repositories built and linked, use Java 21 to run the
+three-broker recovery scenario from the package root:
+
+```sh
+bash scripts/download-kafka-fixture.sh /tmp/lakehouse-kafka-fixture
+export KAFKA_HOME=/tmp/lakehouse-kafka-fixture/kafka_2.13-3.9.1
+npm run test:integration:catalog
+```
+
+The scenario exercises partition rebalances, leader failover, broker restart,
+and committed and aborted transactions with both Kafka clients. Set
+`KAFKA_BROKERS` to also run the process-crash recovery scenario against an
+existing broker.

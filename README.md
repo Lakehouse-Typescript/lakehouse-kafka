@@ -6,6 +6,9 @@ tables, or both. Each table writer saves the last Kafka position with the rows
 it wrote. After a restart, it resumes from that position and skips rows already
 saved.
 
+[Quick start](#quick-start-iceberg) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
+
+
 ## Data flow
 
 ```mermaid
@@ -36,9 +39,9 @@ install the connectors used by your pipeline.
 | Kafka Platform | `npm install lakehouse-kafka kafka-platform iceberg-typescript` | `npm install lakehouse-kafka kafka-platform delta-typescript` |
 | KafkaJS | `npm install lakehouse-kafka kafkajs iceberg-typescript` | `npm install lakehouse-kafka kafkajs delta-typescript` |
 
-Use Node.js 22.15 or later for Iceberg sinks. Delta sinks use Node.js 24 or
-later because `delta-typescript` requires it. To write to both formats, install
-both table packages and add both sink adapters to `KafkaLakehouseSink`.
+Use Node.js 22.15 or later for Iceberg and Delta sinks. To write to both
+formats, install both table packages and add both sink adapters to
+`KafkaLakehouseSink`.
 
 The Iceberg adapter works with any compatible Iceberg catalog client. Use
 `iceberg-catalog` and `iceberg-sql` when you want the local REST catalog shown
@@ -135,6 +138,10 @@ try {
 ```
 
 The example uses [`RestCatalog.connect` from `iceberg-typescript`][rest-catalog-guide].
+The sink accepts catalogs that implement `loadTableMetadata(identifier)` and
+`transaction(identifier, work, options)`, as described by
+`IcebergCatalogLike`. For a SQLite-backed catalog, start the REST catalog
+server and connect to its endpoint as shown in the local workflow.
 
 `runKafkaClientSink` creates a consumer for the sink's configured group, turns
 off Kafka auto-commit, and closes that consumer when the signal aborts. The
@@ -157,6 +164,9 @@ an error. See the [configuration guide](docs/configuration.md) for each option.
 
 ## Documentation
 
+For Avro, JSON Schema, and Protobuf records, see
+[Schema Registry decoding](docs/schema-registry.md).
+
 Generate the public TypeScript API reference with `npm run docs:api`. CI
 uploads the HTML as the `api-reference` artifact.
 
@@ -176,9 +186,20 @@ with the commands above.
 
 The catalog integration needs built sibling checkouts of `iceberg-typescript`,
 `iceberg-sql`, `iceberg-catalog`, and `delta-typescript` (the checkout folder is
-named `delta-lake-ts`). The Kafka and published-consumer integrations create a
+named `delta-typescript`). The Kafka and published-consumer integrations create a
 temporary topic, write records to lakehouse tables, and check the saved data
 and group offsets. Set `KAFKA_BROKERS` to a broker that permits temporary topic
 creation and deletion.
 
 [rest-catalog-guide]: https://github.com/Lakehouse-Typescript/iceberg-typescript/blob/main/docs/cli.md#attach-a-rest-catalog
+
+## Development
+
+Build and check the package from a local checkout.
+
+```sh
+npm install
+npm run build
+npm run typecheck
+npm test
+```

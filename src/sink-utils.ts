@@ -1,5 +1,6 @@
 import { checkTopicIdentity } from './source-identity.js';
 import { KafkaLakehouseError } from './errors.js';
+import { errorProperty, hasAbortCause, hasUnknownWriteOutcome } from './write-outcome.js';
 import type {
   SinkCheckpoint,
   SourceCheckpointOptions,
@@ -15,6 +16,12 @@ export interface SinkAdapterOptions extends SourceCheckpointOptions {
 export interface SinkAdapterSettings {
   readonly name: string;
   readonly conflictRetries: number;
+}
+
+export function waitForConflictRetry(attempt: number): Promise<void> {
+  const ceiling = Math.min(250, 10 * 2 ** Math.min(attempt, 5));
+  const delay = Math.floor(ceiling * (0.5 + Math.random() * 0.5));
+  return new Promise((resolve) => setTimeout(resolve, delay));
 }
 
 export function resolveSinkAdapterSettings(
@@ -92,19 +99,19 @@ export function writerEpochError(
 }
 
 export function isCommitConflict(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) {
+  if (typeof error !== 'object' || error === null ||
+    hasUnknownWriteOutcome(error) || hasAbortCause(error)) {
     return false;
   }
-  const value = error as {
-    code?: unknown;
-    deltaCode?: unknown;
-    icebergCode?: unknown;
-    status?: unknown;
-    statusCode?: unknown;
-  };
-  return value.code === 'COMMIT_CONFLICT' || value.code === 'DELTA_COMMIT_CONFLICT' ||
-    value.deltaCode === 'COMMIT_CONFLICT' || value.icebergCode === 'COMMIT_CONFLICT' ||
-    value.status === 409 || value.statusCode === 409;
+  const codes = ['code', 'deltaCode', 'icebergCode', 'sqlCode']
+    .map((key) => errorProperty(error, key))
+    .filter((code): code is string => typeof code === 'string');
+  if (codes.some((code) => code === 'COMMIT_CONFLICT' || code === 'DELTA_COMMIT_CONFLICT')) {
+    return true;
+  }
+  // A typed 409 can describe a different conflict, such as an existing catalog.
+  return codes.length === 0 &&
+    (errorProperty(error, 'status') === 409 || errorProperty(error, 'statusCode') === 409);
 }
 
 export class TopicIdentityResetGuard {

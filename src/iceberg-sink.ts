@@ -37,9 +37,11 @@ import {
   type SinkAdapterOptions,
   topicResetCheckpoint,
   TopicIdentityResetGuard,
+  waitForConflictRetry,
   writerEpochError,
 } from './sink-utils.js';
 import { SKIPPED_ROW } from './skipped-row.js';
+import { hasWriteOutcome } from './write-outcome.js';
 
 export interface IcebergSinkOptions extends SinkAdapterOptions {
   readonly branch?: string;
@@ -125,14 +127,6 @@ function covers(
 ): boolean {
   return records.every((record) =>
     (checkpoint.nextOffsets.get(record.partition) ?? 0n) > offsetBigInt(record.offset));
-}
-
-function isUnknownCommit(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) {
-    return false;
-  }
-  const value = error as { code?: unknown; icebergCode?: unknown };
-  return value.code === 'COMMIT_STATE_UNKNOWN' || value.icebergCode === 'COMMIT_STATE_UNKNOWN';
 }
 
 /** Appends Kafka rows and their offset checkpoint in one Iceberg snapshot. */
@@ -288,14 +282,15 @@ export class IcebergSinkAdapter {
         }
         return { checkpoint, insertedRows, commitId };
       } catch (error) {
-        if (isCommitConflict(error) && attempt < this.conflictRetries) {
-          continue;
-        }
-        if (isUnknownCommit(error)) {
+        if (hasWriteOutcome(error, 'COMMIT_STATE_UNKNOWN')) {
           const checkpoint = await this.checkpoint(resolved);
           if (covers(checkpoint, records)) {
             return { checkpoint, insertedRows: 0, commitId };
           }
+        }
+        if (isCommitConflict(error) && attempt < this.conflictRetries) {
+          await waitForConflictRetry(attempt);
+          continue;
         }
         throw error;
       }

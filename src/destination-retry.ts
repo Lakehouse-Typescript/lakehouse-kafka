@@ -1,5 +1,6 @@
 import { KafkaLakehouseError } from './errors.js';
 import { SinkFanoutError } from './coordinator.js';
+import { errorProperty as property, hasAbortCause, hasUnknownWriteOutcome } from './write-outcome.js';
 
 export interface DestinationRetryOptions {
   /** Retries after the first attempt. Omit to retry transient failures until the runner stops. */
@@ -45,6 +46,7 @@ const retryableNetworkCodes = new Set([
 
 const retryableServiceCodes = new Set([
   'COMMIT_CONFLICT',
+  'DELTA_COMMIT_CONFLICT',
   'DEADLINE_EXCEEDED',
   'INTERNAL_ERROR',
   'REQUEST_TIMED_OUT',
@@ -67,17 +69,6 @@ const retryableServiceCodes = new Set([
 
 const retryableHttpStatuses = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
-function property(value: unknown, key: string): unknown {
-  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
-    return undefined;
-  }
-  try {
-    return (value as Record<string, unknown>)[key];
-  } catch {
-    return undefined;
-  }
-}
-
 function httpStatus(value: unknown): number | undefined {
   const candidates = [
     property(value, 'status'),
@@ -98,29 +89,36 @@ function httpStatus(value: unknown): number | undefined {
   return undefined;
 }
 
+function fanoutStatuses(error: unknown): ReadonlyMap<unknown, unknown> | undefined {
+  if (error instanceof SinkFanoutError) return error.statuses;
+  if (property(error, 'name') !== 'SinkFanoutError') return;
+  const statuses = property(error, 'statuses');
+  return statuses instanceof Map ? statuses : undefined;
+}
+
 function hasNonRetryableCondition(error: unknown, seen = new Set<object>()): boolean {
   if ((typeof error !== 'object' && typeof error !== 'function') || error === null || seen.has(error)) {
     return false;
   }
   seen.add(error);
 
-  if (error instanceof SinkFanoutError) {
-    for (const status of error.statuses.values()) {
-      if (!status.confirmed && hasNonRetryableCondition(status.error, seen)) {
+  const statuses = fanoutStatuses(error);
+  if (statuses) {
+    for (const status of statuses.values()) {
+      if (property(status, 'confirmed') !== true &&
+        hasNonRetryableCondition(property(status, 'error'), seen)) {
         return true;
       }
     }
   }
 
-  const name = property(error, 'name');
-  const codeValues = [
-    property(error, 'code'),
-    property(error, 'deltaCode'),
-    property(error, 'icebergCode'),
-    name,
-  ];
-  if (name === 'AbortError' || name === 'AbortErrorException' ||
-    codeValues.includes('COMMIT_STATE_UNKNOWN')) {
+  if (hasAbortCause(error) || hasUnknownWriteOutcome(error)) {
+    return true;
+  }
+
+  const errors = property(error, 'errors');
+  if (property(error, 'name') === 'AggregateError' && Array.isArray(errors) &&
+    errors.some((nested: unknown) => hasNonRetryableCondition(nested, seen))) {
     return true;
   }
 
@@ -141,6 +139,7 @@ function isTransientError(error: unknown, seen = new Set<object>()): boolean {
     property(error, 'code'),
     property(error, 'deltaCode'),
     property(error, 'icebergCode'),
+    property(error, 'sqlCode'),
     name,
   ];
   if (codeValues.includes('COMMIT_STATE_UNKNOWN')) {return false;}
@@ -150,6 +149,15 @@ function isTransientError(error: unknown, seen = new Set<object>()): boolean {
     Number.isSafeInteger(numericCode) && numericCode >= 100 && numericCode <= 599
     ? numericCode
     : undefined);
+  if (status === 409) {
+    const typedCodes = ['code', 'deltaCode', 'icebergCode', 'sqlCode']
+      .map((key) => property(error, key))
+      .filter((code): code is string => typeof code === 'string');
+    if (typedCodes.length > 0 && !typedCodes.some((code) =>
+      retryableServiceCodes.has(code) || retryableNetworkCodes.has(code))) {
+      return false;
+    }
+  }
   if (status !== undefined && retryableHttpStatuses.has(status)) {
     return true;
   }
@@ -172,10 +180,11 @@ export function isRetryableDestinationError(error: unknown): boolean {
   if (hasNonRetryableCondition(error)) {
     return false;
   }
-  if (error instanceof SinkFanoutError) {
-    const failed = [...error.statuses.values()].filter(({ confirmed }) => !confirmed);
-    return failed.length > 0 && failed.every(({ error: sinkError }) =>
-      isTransientError(sinkError));
+  const statuses = fanoutStatuses(error);
+  if (statuses) {
+    const failed = [...statuses.values()].filter((status) => property(status, 'confirmed') !== true);
+    return failed.length > 0 && failed.every((status) =>
+      isTransientError(property(status, 'error')));
   }
   return isTransientError(error);
 }

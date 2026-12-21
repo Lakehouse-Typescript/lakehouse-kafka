@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
+import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { DeltaTable } from '../../../delta-lake-ts/dist/index.js';
 import {
   IcebergSinkAdapter,
   KafkaLakehouseSink,
@@ -11,6 +11,24 @@ import {
 } from '../../dist/index.js';
 import { startLakehouse } from '../../../iceberg-catalog/test/workflows/lakehouse.mjs';
 import { DeterministicTopic, FakeKafkaJsConsumer } from '../support/fake-kafka.mjs';
+
+async function loadDeltaTable() {
+  for (const entry of [
+    new URL('../../../delta-typescript/dist/index.js', import.meta.url),
+    new URL('../../../delta%20typescript/dist/index.js', import.meta.url),
+    new URL('../../../delta-lake-ts/dist/index.js', import.meta.url),
+  ]) {
+    try {
+      await access(entry);
+      return (await import(entry.href)).DeltaTable;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+  throw new Error('Build delta-typescript before running the lakehouse scenario');
+}
+
+const DeltaTable = await loadDeltaTable();
 
 const namespace = ['stream'];
 const identifier = { namespace, name: 'orders_events' };

@@ -1,3 +1,5 @@
+import { SinkFanoutError, unconfirmedProgress } from './error-definitions.js';
+export { SinkFanoutError } from './error-definitions.js';
 import { KafkaLakehouseError } from './errors.js';
 import { deduplicateBatch } from './batch.js';
 import { lowestNextOffset, mergeNextOffsets, offsetBigInt } from './offset-utils.js';
@@ -5,6 +7,7 @@ import { resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { isPickedOffset } from './iceberg-offset-ranges.js';
 import { writerEpochError } from './sink-utils.js';
+import { hasUnknownWriteOutcome } from './write-outcome.js';
 import type {
   KafkaRecord,
   KafkaSource,
@@ -54,6 +57,7 @@ export interface FanoutResult {
 
 export interface KafkaLakehouseSinkOptions {
   readonly writerEpoch?: bigint;
+  readonly mappingConcurrency?: number;
   readonly onPoisonBatch?: (failure: PoisonBatchFailure) => 'retry' | 'skip' | Promise<'retry' | 'skip'>;
 }
 
@@ -108,21 +112,6 @@ function uniqueMappingFailures(
   }));
 }
 
-export class SinkFanoutError extends KafkaLakehouseError {
-  readonly statuses: ReadonlyMap<string, SinkProgress>;
-
-  constructor(statuses: ReadonlyMap<string, SinkProgress>, options?: ErrorOptions) {
-    const failed = unconfirmedProgress(statuses).map(({ sink }) => sink);
-    super(
-      'SINK_COMMIT_FAILED',
-      `Kafka batch was not confirmed by every sink: ${failed.join(', ')}`,
-      options,
-    );
-    this.name = 'SinkFanoutError';
-    this.statuses = statuses;
-  }
-}
-
 function targetOffsets(records: readonly KafkaRecord[]): Map<number, bigint> {
   return mergeNextOffsets(new Map<number, bigint>(), records);
 }
@@ -153,10 +142,6 @@ function createSinkProgress(
   };
 }
 
-function unconfirmedProgress(statuses: ReadonlyMap<string, SinkProgress>): SinkProgress[] {
-  return [...statuses.values()].filter(({ confirmed }) => !confirmed);
-}
-
 function safeOffsetsFor(
   target: ReadonlyMap<number, bigint>,
   checkpoints: readonly SinkCheckpoint[],
@@ -172,6 +157,7 @@ function safeOffsetsFor(
 export class KafkaLakehouseSink {
   private readonly sinkList: readonly SinkBinding[];
   private readonly writerEpoch: bigint;
+  private readonly mappingConcurrency: number;
   private readonly onPoisonBatch: KafkaLakehouseSinkOptions['onPoisonBatch'];
   private latestStatuses = new Map<string, SinkProgress>();
 
@@ -186,6 +172,8 @@ export class KafkaLakehouseSink {
     this.onPoisonBatch = typeof writerEpochOrOptions === 'bigint'
       ? undefined
       : writerEpochOrOptions.onPoisonBatch;
+    this.mappingConcurrency = typeof writerEpochOrOptions === 'bigint'
+      ? 64 : writerEpochOrOptions.mappingConcurrency ?? 64;
     if (sinks.length === 0) {
       throw new KafkaLakehouseError('INVALID_ARGUMENT', 'At least one lakehouse sink is required');
     }
@@ -194,6 +182,9 @@ export class KafkaLakehouseSink {
     }
     if (writerEpoch < 0n) {
       throw new KafkaLakehouseError('INVALID_ARGUMENT', 'writerEpoch must be non-negative');
+    }
+    if (!Number.isSafeInteger(this.mappingConcurrency) || this.mappingConcurrency < 1) {
+      throw new KafkaLakehouseError('INVALID_ARGUMENT', 'mappingConcurrency must be a positive safe integer');
     }
     this.writerEpoch = writerEpoch;
     this.sinkList = [...sinks];
@@ -272,25 +263,38 @@ export class KafkaLakehouseSink {
     source: ResolvedKafkaSource,
     checkpoints: ReadonlyMap<string, SinkCheckpoint>,
   ): Promise<SinkMappingAttempt[]> {
-    return Promise.all(this.sinkList.map(async ({ adapter, mapRecord }) => ({
+    const attempts = this.sinkList.map(({ adapter }) => ({
       sink: adapter.name,
-      outcomes: await Promise.all(records.map(async (record): Promise<MappingOutcome> => {
+      outcomes: new Array<MappingOutcome>(records.length),
+    }));
+    const total = records.length * this.sinkList.length;
+    let next = 0;
+    const mapNext = async (): Promise<void> => {
+      while (next < total) {
+        const position = next++;
+        const sinkIndex = position % this.sinkList.length;
+        const recordIndex = Math.floor(position / this.sinkList.length);
+        const { adapter, mapRecord } = this.sinkList[sinkIndex]!;
+        const record = records[recordIndex]!;
         const checkpoint = checkpoints.get(adapter.name);
         const offset = offsetBigInt(record.offset);
         if (checkpoint && (
           (checkpoint.nextOffsets.get(record.partition) ?? 0n) > offset ||
           isPickedOffset(checkpoint, record.partition, offset)
         )) {
-          return { ok: true, row: SKIPPED_ROW };
+          attempts[sinkIndex]!.outcomes[recordIndex] = { ok: true, row: SKIPPED_ROW };
+          continue;
         }
         try {
           const row = await mapRecord(record, source);
-          return { ok: true, row: row === undefined ? SKIPPED_ROW : row };
+          attempts[sinkIndex]!.outcomes[recordIndex] = { ok: true, row: row === undefined ? SKIPPED_ROW : row };
         } catch (error) {
-          return { ok: false, record, error };
+          attempts[sinkIndex]!.outcomes[recordIndex] = { ok: false, record, error };
         }
-      })),
-    })));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(this.mappingConcurrency, total) }, mapNext));
+    return attempts;
   }
 
   private writeBatchToSinks(
@@ -481,6 +485,9 @@ export class KafkaLakehouseSink {
     let attempts = await this.writeBatchToSinks(pending, rowsBySink, source);
     let statuses = await this.statusesFromWrites(attempts, target, before, source);
     let unconfirmed = unconfirmedProgress(statuses);
+    if (unconfirmed.some(({ error }) => hasUnknownWriteOutcome(error))) {
+      this.failBatch(statuses);
+    }
     if (unconfirmed.length > 0 && !skipped) {
       this.latestStatuses = statuses;
       const failures = unconfirmed.map(({ sink, error }) => ({

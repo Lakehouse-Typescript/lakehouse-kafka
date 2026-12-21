@@ -265,6 +265,29 @@ function recordsFromBatch(batch: KafkaSinkBatch): KafkaRecord[] {
   }));
 }
 
+function validateBatchOffsets(batch: KafkaSinkBatch): bigint {
+  const first = offsetBigInt(batch.messages[0]!.offset);
+  const fetched = batch.fetchedOffset === undefined ? first : offsetBigInt(batch.fetchedOffset);
+  if (fetched > first) {
+    throw new KafkaLakehouseError(
+      'INVALID_ARGUMENT',
+      `Kafka delivered offset ${first} before fetched offset ${fetched} for partition ${batch.partition}`,
+    );
+  }
+  let previous = first;
+  for (let index = 1; index < batch.messages.length; index += 1) {
+    const offset = offsetBigInt(batch.messages[index]!.offset);
+    if (offset <= previous) {
+      throw new KafkaLakehouseError(
+        'INVALID_ARGUMENT',
+        `Kafka delivered offsets ${previous} and ${offset} out of order for partition ${batch.partition}`,
+      );
+    }
+    previous = offset;
+  }
+  return fetched;
+}
+
 async function reportError(
   callback: ((error: unknown) => void | Promise<void>) | undefined,
   error: unknown,
@@ -832,6 +855,7 @@ export async function runKafkaSink(
               `Kafka delivered ${batch.topic}; this sink subscribes to ${source.topic}`,
             );
           }
+          const fetchedOffset = validateBatchOffsets(batch);
           const bounds = await getBounds(false, [batch.partition]);
           if (!isBatchCurrent()) {
             return;
@@ -861,10 +885,6 @@ export async function runKafkaSink(
             });
             return true;
           };
-          const firstOffset = offsetBigInt(batch.messages[0]!.offset);
-          const fetchedOffset = batch.fetchedOffset === undefined
-            ? firstOffset
-            : offsetBigInt(batch.fetchedOffset);
           if (!partitionHasCheckpoint && initialOffset === 'latest' && fetchedOffset < safeStart) {
             if (seekToSafeStart()) {
               return;

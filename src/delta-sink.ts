@@ -25,6 +25,7 @@ import {
   topicResetCheckpoint,
   TopicIdentityResetGuard,
   writerEpochError,
+  waitForConflictRetry,
 } from './sink-utils.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 
@@ -247,6 +248,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       } catch (error) {
         if (isCommitConflict(error) && attempt < this.conflictRetries) {
           lastConflict = error;
+          await waitForConflictRetry(attempt);
           continue;
         }
         throw error;

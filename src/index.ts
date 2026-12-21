@@ -1,4 +1,5 @@
-export { KafkaLakehouseError } from './errors.js';
+export { KafkaLakehouseError, getSinkErrorCode } from './errors.js';
+export type { SinkErrorCode } from './errors.js';
 export type { DestinationRetryEvent, DestinationRetryOptions } from './destination-retry.js';
 export { IcebergSinkAdapter } from './iceberg-sink.js';
 export type { IcebergSinkOptions } from './iceberg-sink.js';

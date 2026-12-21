@@ -871,6 +871,48 @@ function eachBatchPayload({ topic = 'orders', partition = 0, offset = '0', fetch
   };
 }
 
+test('KafkaJS runner rejects invalid batch offsets before writing or committing', async () => {
+  for (const [offsets, fetchedOffset] of [
+    [['0', '2', '1'], '0'],
+    [['0', '0'], '0'],
+    [['0', '-1'], '0'],
+    [['1', '2'], '2'],
+  ]) {
+    const consumer = new RunnerConsumer();
+    consumer.stop = undefined;
+    let writes = 0;
+    const sink = runnerSink({ async processBatch() { writes += 1; } });
+    consumer.runImpl = async ({ eachBatch }) => {
+      const payload = eachBatchPayload({ fetchedOffset });
+      payload.batch.messages = offsets.map((offset) => ({ offset, value: 'value' }));
+      await eachBatch(payload);
+    };
+    await assert.rejects(runKafkaJsSink(consumer, sink, { maxBatchWaitMs: 0 }),
+      { code: 'INVALID_ARGUMENT' });
+    assert.equal(writes, 0);
+    assert.deepEqual(consumer.commits, []);
+  }
+});
+
+test('KafkaJS runner accepts ordered offsets with gaps', async () => {
+  const consumer = new RunnerConsumer();
+  consumer.stop = undefined;
+  const sink = runnerSink();
+  const processBatch = sink.processBatch.bind(sink);
+  let received;
+  sink.processBatch = async (records) => {
+    received = records.map(({ offset }) => offset);
+    return processBatch(records);
+  };
+  consumer.runImpl = async ({ eachBatch }) => {
+    const payload = eachBatchPayload({ fetchedOffset: '0' });
+    payload.batch.messages = ['0', '3'].map((offset) => ({ offset, value: 'value' }));
+    await eachBatch(payload);
+  };
+  await runKafkaJsSink(consumer, sink, { maxBatchWaitMs: 0 });
+  assert.deepEqual(received, ['0', '3']);
+});
+
 test('coordinator validates configuration and checkpoint failures', async () => {
   assert.throws(() => new KafkaLakehouseSink(sourceInput, []), (error) => error.code === 'INVALID_ARGUMENT');
   const adapter = {
@@ -1384,11 +1426,15 @@ test('Iceberg sink handles initialization, conflict retries, unknown commits, an
   await assert.rejects(exhaustedSink.writeBatch([record()], [{}]), (error) => error === exhaustedConflict);
 
   const uncertainCatalog = new MemoryIcebergCatalog();
-  uncertainCatalog.afterTransactionFailures.push(Object.assign(new Error('unknown'), { icebergCode: 'COMMIT_STATE_UNKNOWN' }));
+  uncertainCatalog.afterTransactionFailures.push(Object.assign(
+    new Error('unknown', { cause: { icebergCode: 'COMMIT_STATE_UNKNOWN' } }),
+    { status: 409 },
+  ));
   const uncertainSink = new IcebergSinkAdapter(uncertainCatalog, tableIdentifier, sourceInput);
   const recovered = await uncertainSink.writeBatch([record()], [{ id: 1 }]);
   assert.equal(recovered.insertedRows, 0);
   assert.equal(recovered.checkpoint.nextOffsets.get(0), 1n);
+  assert.equal(uncertainCatalog.appendCalls.length, 1);
 
   const failedUnknownCatalog = new MemoryIcebergCatalog();
   failedUnknownCatalog.beforeTransactionFailures.push(Object.assign(new Error('unknown'), { code: 'COMMIT_STATE_UNKNOWN' }));
