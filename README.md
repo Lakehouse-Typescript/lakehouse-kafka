@@ -137,11 +137,17 @@ try {
 }
 ```
 
+The Kafka Platform runner sizes its default poll to `maxBufferedRecords`
+(5,000 by default), up to 20,000 records. Set
+`consumerOptions.maxPollRecords` to choose a different poll size. Larger polls
+can reduce the number of lakehouse commits during a backlog.
+
 The example uses [`RestCatalog.connect` from `iceberg-typescript`][rest-catalog-guide].
-The sink accepts catalogs that implement `loadTableMetadata(identifier)` and
-`transaction(identifier, work, options)`, as described by
-`IcebergCatalogLike`. For a SQLite-backed catalog, start the REST catalog
-server and connect to its endpoint as shown in the local workflow.
+The sink also accepts a `SQLiteCatalog` opened through
+`iceberg-typescript/catalog-sql`. Pass the catalog directly to
+`new IcebergSinkAdapter(catalog, identifier, source)` to commit rows and
+checkpoints in one local catalog transaction. Catalogs implementing
+`IcebergCatalogLike` can use the REST transaction interface.
 
 `runKafkaClientSink` creates a consumer for the sink's configured group, turns
 off Kafka auto-commit, and closes that consumer when the signal aborts. The
@@ -176,6 +182,7 @@ uploads the HTML as the `api-reference` artifact.
 npm test
 npm run test:integration:kafka
 npm run test:integration:catalog
+npm run test:integration:sqlite
 npm run test:integration:published
 ```
 
@@ -186,8 +193,10 @@ with the commands above.
 
 The catalog integration needs built sibling checkouts of `iceberg-typescript`,
 `iceberg-sql`, `iceberg-catalog`, and `delta-typescript` (the checkout folder is
-named `delta-typescript`). The Kafka and published-consumer integrations create a
-temporary topic, write records to lakehouse tables, and check the saved data
+named `delta-typescript`). The SQLite integration uses the installed
+`iceberg-typescript` peer. Set `ICEBERG_SQLITE_MODULE` to a file URL to use a
+built local `dist/entrypoints/sql.js` instead. The Kafka and published-consumer
+integrations create a temporary topic, write records to lakehouse tables, and check the saved data
 and group offsets. Set `KAFKA_BROKERS` to a broker that permits temporary topic
 creation and deletion.
 

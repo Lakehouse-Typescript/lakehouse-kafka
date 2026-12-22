@@ -1,4 +1,5 @@
 import {
+  DEFAULT_MAX_BUFFERED_RECORDS,
   kafkaSinkConsumerEvents,
   runKafkaSink,
   type KafkaSinkBatch,
@@ -391,7 +392,11 @@ export async function runKafkaClientSink(
     onPartitionsAssigned: () => adapterHolder.value?.onPartitionsAssigned(),
   };
   const consumer = client.consumer(nativeConsumerOptions(
-    options.consumerOptions,
+    {
+      ...options.consumerOptions,
+      maxPollRecords: options.consumerOptions?.maxPollRecords ??
+        Math.min(options.maxBufferedRecords ?? DEFAULT_MAX_BUFFERED_RECORDS, 20_000),
+    },
     source.groupId,
     nativeAutoOffsetReset,
     rebalanceListener,

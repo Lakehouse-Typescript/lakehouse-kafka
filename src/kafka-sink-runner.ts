@@ -149,6 +149,8 @@ export interface KafkaSinkConsumeOptions {
   readonly eachBatch: (payload: KafkaSinkBatchContext) => Promise<void>;
 }
 
+export const DEFAULT_MAX_BUFFERED_RECORDS = 5_000;
+
 /** Internal consumer port shared by the Kafka client adapters. */
 export interface KafkaSinkConsumerLike {
   readonly managed: boolean;
@@ -178,6 +180,7 @@ export interface KafkaSinkRunnerOptions {
   ) => Promise<readonly { readonly partition: number; readonly offset: bigint }[]>;
   readonly offsetBoundsCheckIntervalMs?: number;
   readonly sourceIdentityCheckIntervalMs?: number;
+  /** Maximum wait for a partial batch, in milliseconds. Defaults to 1,000. */
   readonly maxBatchWaitMs?: number;
   readonly maxBufferedRecords?: number;
   readonly destinationRetry?: DestinationRetryOptions;
@@ -353,8 +356,8 @@ interface ResolvedKafkaSinkRunnerOptions {
 function resolveRunnerOptions(options: KafkaSinkRunnerOptions): ResolvedKafkaSinkRunnerOptions {
   const initialOffset = options.initialOffset ??
     (options.fromBeginning === false ? 'latest' : 'earliest');
-  const maxBatchWaitMs = options.maxBatchWaitMs ?? 60_000;
-  const maxBufferedRecords = options.maxBufferedRecords ?? 5_000;
+  const maxBatchWaitMs = options.maxBatchWaitMs ?? 1_000;
+  const maxBufferedRecords = options.maxBufferedRecords ?? DEFAULT_MAX_BUFFERED_RECORDS;
   const offsetBoundsCheckIntervalMs = options.offsetBoundsCheckIntervalMs ?? 30_000;
   const sourceIdentityCheckIntervalMs = options.sourceIdentityCheckIntervalMs ?? 0;
   const partitionsConsumedConcurrently = options.partitionsConsumedConcurrently ?? 4;
