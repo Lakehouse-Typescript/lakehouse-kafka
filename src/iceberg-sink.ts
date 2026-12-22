@@ -23,6 +23,7 @@ import type { PersistedCheckpoint } from './iceberg-checkpoint.js';
 import type {
   CommitResult,
   IcebergCatalogLike,
+  IcebergLocalCatalogLike,
   IcebergTableIdentifier,
   IcebergTransactionLike,
   KafkaRecord,
@@ -45,6 +46,28 @@ import { hasWriteOutcome } from './write-outcome.js';
 
 export interface IcebergSinkOptions extends SinkAdapterOptions {
   readonly branch?: string;
+}
+
+function normalizeCatalog(catalog: IcebergCatalogLike | IcebergLocalCatalogLike): IcebergCatalogLike {
+  if ('loadTableMetadata' in catalog) return catalog;
+  return {
+    async loadTableMetadata(identifier) {
+      const table = await catalog.loadTable(identifier);
+      return { metadata: table.metadata };
+    },
+    async transaction(identifier, work) {
+      return catalog.transaction([identifier], async (transaction) => {
+        let table = transaction.table(identifier);
+        await work({
+          get table() { return table; },
+          async append(rows, options) { table = await table.append(rows, options); },
+          async updateProperties(updates, removals) {
+            table = await table.updateProperties(updates, removals);
+          },
+        });
+      });
+    },
+  };
 }
 
 function branchesAtCurrentHead(
@@ -137,13 +160,15 @@ export class IcebergSinkAdapter {
   private readonly conflictRetries: number;
   private readonly identityGuard = new TopicIdentityResetGuard();
   private tableUuid: string | undefined;
+  private readonly catalog: IcebergCatalogLike;
 
   constructor(
-    private readonly catalog: IcebergCatalogLike,
+    catalog: IcebergCatalogLike | IcebergLocalCatalogLike,
     private readonly identifier: IcebergTableIdentifier,
     private readonly source: Parameters<typeof resolveSource>[0],
     private readonly options: IcebergSinkOptions = {},
   ) {
+    this.catalog = normalizeCatalog(catalog);
     const settings = resolveSinkAdapterSettings(options, 'iceberg');
     this.name = settings.name;
     this.branch = options.branch ?? 'main';
@@ -261,7 +286,7 @@ export class IcebergSinkAdapter {
                 },
               },
             );
-            transaction.updateProperties({
+            await transaction.updateProperties({
               [icebergTableCheckpointKey(resolved, this.branch)]: JSON.stringify(nextCheckpoint),
             });
             insertedRows = acceptedRows.length;

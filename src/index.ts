@@ -38,6 +38,8 @@ export type {
   CommitResult,
   DeltaTableLike,
   IcebergCatalogLike,
+  IcebergLocalCatalogLike,
+  IcebergLocalTableLike,
   IcebergTableIdentifier,
   KafkaOffset,
   KafkaRecord,

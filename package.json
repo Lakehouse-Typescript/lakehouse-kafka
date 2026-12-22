@@ -59,6 +59,7 @@
     "test": "npm run typecheck:kafka && npm run build && node --test test/*.test.mjs",
     "test:coverage": "npm run typecheck:kafka && npm run build && node --experimental-test-coverage --test-coverage-lines=99 --test-coverage-branches=98 --test test/*.test.mjs",
     "test:integration:catalog": "npm run build && node --test test/scenarios/*.test.mjs",
+    "test:integration:sqlite": "npm run build && node --test test/integration/sqlite-iceberg.test.mjs",
     "test:integration:arrow": "node --test test/scenarios/arrow-exchange.test.mjs",
     "test:soak:arrow": "node --expose-gc scripts/arrow-soak.mjs",
     "test:integration:kafka": "npm run build && node --test test/integration/kafka.test.mjs",

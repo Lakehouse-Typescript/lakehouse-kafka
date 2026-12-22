@@ -112,7 +112,7 @@ export interface IcebergAppendOptions {
 
 export interface IcebergTransactionLike {
   readonly table: { readonly metadata: IcebergMetadataLike };
-  updateProperties(updates: Record<string, string>, removals?: readonly string[]): void;
+  updateProperties(updates: Record<string, string>, removals?: readonly string[]): void | Promise<void>;
   append(rows: readonly Record<string, unknown>[], options?: IcebergAppendOptions): Promise<void>;
 }
 
@@ -125,6 +125,25 @@ export interface IcebergCatalogLike {
     identifier: IcebergTableIdentifier,
     work: (transaction: IcebergTransactionLike) => void | Promise<void>,
     options?: { readonly retries?: number },
+  ): Promise<unknown>;
+}
+
+/** A catalog that exposes staged local tables, including SQLiteCatalog. */
+export interface IcebergLocalTableLike {
+  readonly metadata: IcebergMetadataLike;
+  append(rows: readonly Record<string, unknown>[], options?: IcebergAppendOptions): Promise<IcebergLocalTableLike>;
+  updateProperties(
+    updates: Record<string, string>, removals?: readonly string[],
+  ): Promise<IcebergLocalTableLike>;
+}
+
+export interface IcebergLocalCatalogLike {
+  loadTable(identifier: IcebergTableIdentifier): Promise<IcebergLocalTableLike>;
+  transaction(
+    identifiers: readonly IcebergTableIdentifier[],
+    work: (transaction: {
+      table(identifier: IcebergTableIdentifier): IcebergLocalTableLike;
+    }) => void | Promise<void>,
   ): Promise<unknown>;
 }
 
