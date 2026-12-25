@@ -170,6 +170,25 @@ setting for a local REST catalog.
 Choose where the consumer starts, how often it writes, and how it resumes after
 an error. See the [configuration guide](docs/configuration.md) for each option.
 
+## Read a partially confirmed batch
+
+`destinationRetry: { maxRetries: 2 }` allows one initial attempt and up to
+two retries for a transient destination error. Suppose Iceberg confirms
+the batch but Delta stays unavailable. On exhaustion, inspect the
+`SinkFanoutError` before deciding what to replay.
+
+```js
+function pendingSinks(error) {
+  return [...error.statuses.values()]
+    .filter((status) => !status.confirmed)
+    .map((status) => status.sink);
+}
+```
+
+In this example only Delta is pending. Keep the source offset at the last
+position confirmed by both sinks. On replay, use the persisted checkpoints
+to identify the rows each sink still needs.
+
 ## Documentation
 
 For Avro, JSON Schema, and Protobuf records, see
