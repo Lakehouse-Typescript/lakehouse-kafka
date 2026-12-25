@@ -36,7 +36,6 @@
     "!dist/**/*.map",
     "README.md",
     "docs/",
-    "CHANGELOG.md",
     "LICENSE"
   ],
   "exports": {

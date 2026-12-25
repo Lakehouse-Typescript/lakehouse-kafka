@@ -8,7 +8,7 @@ tables, or both. Each table writer saves the last Kafka position with the rows
 it wrote. After a restart, it resumes from that position and skips rows already
 saved.
 
-[Quick start](#quick-start-iceberg) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start-iceberg) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
 
 
 ## Data flow
