@@ -1,5 +1,7 @@
 # lakehouse-kafka
 
+Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Kafka sends records through topics. `lakehouse-kafka` reads those records with
 `kafka-platform` or KafkaJS and writes them to Iceberg tables, Delta Lake
 tables, or both. Each table writer saves the last Kafka position with the rows
@@ -212,3 +214,6 @@ npm run build
 npm run typecheck
 npm test
 ```
+
+[lh-pkg]: https://www.npmjs.com/package/lakehouse-kafka
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

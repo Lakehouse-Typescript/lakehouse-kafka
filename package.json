@@ -1,7 +1,7 @@
 {
   "name": "lakehouse-kafka",
   "version": "0.4.0",
-  "description": "Crash-safe Kafka sinks using Kafka Platform or KafkaJS for Iceberg, Delta Lake, or both.",
+  "description": "Stream Kafka records into Iceberg or Delta Lake tables with durable checkpoints in TypeScript.",
   "keywords": [
     "kafka",
     "apache-kafka",
@@ -14,7 +14,9 @@
     "data-ingestion",
     "data-pipeline",
     "typescript",
-    "javascript"
+    "javascript",
+    "kafka-sink",
+    "apache-iceberg"
   ],
   "repository": {
     "type": "git",
@@ -31,6 +33,7 @@
   },
   "files": [
     "dist/",
+    "!dist/**/*.map",
     "README.md",
     "docs/",
     "CHANGELOG.md",
@@ -50,7 +53,7 @@
     "test:readme-installs": "node scripts/check-readme-installs.mjs",
     "build": "tsc -p tsconfig.json",
     "docs:api": "node scripts/build-api-docs.mjs",
-    "prepack": "npm run build",
+    "prepack": "npm run build -- --sourceMap false",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:kafka": "tsc -p tsconfig.kafka.json",
     "typecheck:kafka:local": "npm run build --prefix ../kafka-platform && tsc -p tsconfig.kafka-local.json",
