@@ -16,16 +16,22 @@ import type {
   SinkBinding,
 } from './types.js';
 
-export interface SinkProgress {
+interface SinkProgressBase {
   readonly sink: string;
-  readonly confirmed: boolean;
-  readonly checkpoint?: SinkCheckpoint;
   readonly lagByPartition: ReadonlyMap<number, bigint>;
-  readonly error?: unknown;
   readonly insertedRows?: number;
 }
 
-type SinkProgressDetails = Pick<SinkProgress, 'error' | 'insertedRows'>;
+export type SinkProgress = SinkProgressBase & (
+  | { readonly state: 'confirmed'; readonly confirmed: true; readonly checkpoint: SinkCheckpoint; readonly error?: never }
+  | { readonly state: 'pending'; readonly confirmed: false; readonly checkpoint?: SinkCheckpoint; readonly error?: never }
+  | { readonly state: 'failed'; readonly confirmed: false; readonly checkpoint?: SinkCheckpoint; readonly error: unknown }
+);
+
+interface SinkProgressDetails {
+  readonly error?: unknown;
+  readonly insertedRows?: number;
+}
 
 type MappingOutcome =
   | { readonly ok: true; readonly row: unknown }
@@ -133,13 +139,16 @@ function createSinkProgress(
   confirmed: boolean,
   details: SinkProgressDetails = {},
 ): SinkProgress {
-  return {
+  const base = {
     sink,
-    confirmed,
-    ...(checkpoint && { checkpoint }),
     lagByPartition: lag(target, checkpoint),
-    ...details,
+    ...(details.insertedRows !== undefined && { insertedRows: details.insertedRows }),
   };
+  if (confirmed && checkpoint) return { ...base, state: 'confirmed', confirmed: true, checkpoint };
+  const progress = { ...base, ...(checkpoint && { checkpoint }), confirmed: false as const };
+  return 'error' in details
+    ? { ...progress, state: 'failed', error: details.error }
+    : { ...progress, state: 'pending' };
 }
 
 function safeOffsetsFor(
@@ -242,17 +251,16 @@ export class KafkaLakehouseSink {
   private failureStatusesFor(
     target: ReadonlyMap<number, bigint>,
     checkpoints: ReadonlyMap<string, SinkCheckpoint>,
-    errorForSink: (sink: string) => unknown,
+    detailsForSink: (sink: string) => SinkProgressDetails,
   ): Map<string, SinkProgress> {
     const statuses = new Map<string, SinkProgress>();
     for (const { adapter } of this.sinkList) {
-      const error = errorForSink(adapter.name);
       statuses.set(adapter.name, createSinkProgress(
         adapter.name,
         target,
         checkpoints.get(adapter.name),
         false,
-        error === undefined ? {} : { error },
+        detailsForSink(adapter.name),
       ));
     }
     return statuses;
@@ -400,7 +408,7 @@ export class KafkaLakehouseSink {
     }
     if (beforeFailures.size > 0) {
       const statuses = this.failureStatusesFor(target, before, (sink) =>
-        beforeFailures.get(sink));
+        beforeFailures.has(sink) ? { error: beforeFailures.get(sink) } : {});
       this.failBatch(statuses);
     }
 
@@ -412,7 +420,7 @@ export class KafkaLakehouseSink {
     );
     const fenceError = writerEpochError(this.writerEpoch, higherEpoch);
     if (fenceError) {
-      const statuses = this.failureStatusesFor(target, before, () => fenceError);
+      const statuses = this.failureStatusesFor(target, before, () => ({ error: fenceError }));
       this.failBatch(statuses);
     }
 
@@ -449,9 +457,10 @@ export class KafkaLakehouseSink {
 
     if (mappingFailures.length > 0) {
       const fallbackError = mappingFailures[0]!.error;
-      const statuses = this.failureStatusesFor(target, before, (sink) =>
-        mappingFailures.find((failure) =>
-          failure.sink === sink || failure.sinks?.includes(sink))?.error ?? fallbackError);
+      const statuses = this.failureStatusesFor(target, before, (sink) => ({
+        error: mappingFailures.find((failure) =>
+          failure.sink === sink || failure.sinks?.includes(sink))?.error ?? fallbackError,
+      }));
       this.latestStatuses = statuses;
       const poisonRecords = mappingFailures.map(({ record }) => record!);
       const decision = await this.decidePoisonBatch(

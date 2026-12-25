@@ -437,6 +437,8 @@ test('fan-out uses per-sink row mappings and reports lag on failure', async () =
   await assert.rejects(coordinator.processBatch([record(0, 0)]),
     (error) => error instanceof SinkFanoutError);
   assert.deepEqual(iceberg.rows, [{ amount: '0' }]);
+  assert.equal(coordinator.statuses.get('iceberg').state, 'confirmed');
+  assert.equal(coordinator.statuses.get('delta').state, 'failed');
   assert.equal(coordinator.statuses.get('iceberg').confirmed, true);
   assert.equal(coordinator.statuses.get('delta').confirmed, false);
   assert.equal(coordinator.statuses.get('delta').lagByPartition.get(0), 1n);

@@ -189,6 +189,10 @@ In this example only Delta is pending. Keep the source offset at the last
 position confirmed by both sinks. On replay, use the persisted checkpoints
 to identify the rows each sink still needs.
 
+## Read progress after a batch
+
+Switch on `progress.state`. A `confirmed` sink always has a durable `checkpoint`. A `pending` sink is waiting for another step to succeed. A `failed` sink includes the original `error`. Use `safeOffsets` for source commits once the whole batch succeeds.
+
 ## Documentation
 
 For Avro, JSON Schema, and Protobuf records, see
