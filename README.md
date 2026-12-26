@@ -1,14 +1,10 @@
-# lakehouse-kafka
+# Lakehouse Kafka — Stream to Iceberg and Delta Lake
 
-Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Stream Kafka topics into Apache Iceberg and Delta Lake tables with durable checkpoints in TypeScript. Read with `kafka-platform` or KafkaJS. Each table stores Kafka offsets alongside the rows so the writer can resume from the last saved position.
 
-`lakehouse-kafka` reads Kafka topics with `kafka-platform` or KafkaJS and
-writes to Iceberg tables, Delta Lake tables, or both. Each table saves its
-Kafka offsets with the rows it writes. After a restart, the writer uses
-those offsets to skip rows already saved.
+Node.js 22.15+ · [`lakehouse-kafka` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start-iceberg) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
-
 
 ## Data flow
 

@@ -1,5 +1,7 @@
 # Lakehouse Kafka features
 
+[Quick start](README.md#quick-start-iceberg) · [lakehouse-kafka](README.md)
+
 ## Consume records
 
 - Connect a Kafka Platform or KafkaJS consumer to an Iceberg table, a Delta table or both.
