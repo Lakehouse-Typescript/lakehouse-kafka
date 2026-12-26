@@ -16,15 +16,19 @@ export function minimumCheckpoint(
   return lowestNextOffset(checkpoints.values(), partition, initialOffset);
 }
 
-export function sourceIdentityKey(source: ResolvedKafkaSource): string {
-  return `${source.sourceId}\u0000${source.topicIdentity}`;
+export function sameSourceIdentity(
+  left: ResolvedKafkaSource,
+  right: ResolvedKafkaSource,
+): boolean {
+  return left.sourceId === right.sourceId && left.topicIdentity === right.topicIdentity;
 }
 
-export function hasPartitionCheckpoint(
+export function needsInitialPosition(
   checkpoints: ReadonlyMap<string, SinkCheckpoint>,
   partition: number,
 ): boolean {
-  return [...checkpoints.values()].some(({ nextOffsets }) => nextOffsets.has(partition));
+  return checkpoints.size === 0 ||
+    [...checkpoints.values()].some(({ nextOffsets }) => !nextOffsets.has(partition));
 }
 
 export function startOffset(
@@ -38,10 +42,7 @@ export function startOffset(
   const partitionBounds = bounds?.find(({ partition: value }) => value === partition);
   let fallback = explicitOffset === undefined ? undefined : offsetBigInt(explicitOffset);
   if (fallback === undefined && initialOffset === 'latest') {
-    const hasMissingCheckpoint = [...checkpoints.values()].some(
-      ({ nextOffsets }) => !nextOffsets.has(partition),
-    );
-    if (!partitionBounds && (!hasPartitionCheckpoint(checkpoints, partition) || hasMissingCheckpoint)) {
+    if (!partitionBounds && needsInitialPosition(checkpoints, partition)) {
       throw new KafkaLakehouseError(
         'INVALID_ARGUMENT',
         `Offset bounds are required to start new partition ${partition} at the latest offset`,
@@ -49,9 +50,8 @@ export function startOffset(
     }
     fallback = partitionBounds?.high ?? 0n;
   }
-  const needsInitialPosition = !hasPartitionCheckpoint(checkpoints, partition) ||
-    [...checkpoints.values()].some(({ nextOffsets }) => !nextOffsets.has(partition));
-  if (fallback === undefined && needsInitialPosition && initialOffset.startsWith('by_duration:')) {
+  if (fallback === undefined && initialOffset.startsWith('by_duration:') &&
+    needsInitialPosition(checkpoints, partition)) {
     const timestampOffset = timestampOffsets?.get(partition);
     if (timestampOffset === undefined) {
       throw new KafkaLakehouseError(

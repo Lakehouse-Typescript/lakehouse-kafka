@@ -230,9 +230,9 @@ export ICEBERG_BEARER_TOKEN=local-lakehouse-token-example-32-bytes
 node sink-orders.mjs
 ```
 
-`maxBatchWaitMs` is one second here so a small local workload reaches the
-tables promptly. The 60-second default combines more records per write for
-steady workloads. The `onProgress` callback reports each completed batch.
+This example uses the default one-second wait for a partial batch. Increase
+`maxBatchWaitMs` to combine more records per write. The `onProgress` callback
+reports each completed batch.
 
 The sink commits table checkpoints before it commits Kafka group offsets, so
 restarting `sink-orders.mjs` resumes from the saved table positions. Keep the

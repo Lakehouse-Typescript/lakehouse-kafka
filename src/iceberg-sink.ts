@@ -351,10 +351,13 @@ export class IcebergSinkAdapter {
         return { checkpoint, insertedRows, commitId };
       } catch (error) {
         if (hasWriteOutcome(error, 'COMMIT_STATE_UNKNOWN')) {
-          const checkpoint = await this.checkpoint(resolved);
-          if (covers(checkpoint, records)) {
+          // A failed verification read must not turn an uncertain write into
+          // a retryable read error or make it eligible for onPoisonBatch.
+          const checkpoint = await this.checkpoint(resolved).catch(() => undefined);
+          if (checkpoint && covers(checkpoint, records)) {
             return { checkpoint, insertedRows: 0, commitId };
           }
+          throw error;
         }
         if (isCommitConflict(error) && attempt < this.conflictRetries) {
           await waitForConflictRetry(attempt);

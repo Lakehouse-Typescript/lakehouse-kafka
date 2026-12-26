@@ -1106,6 +1106,35 @@ test('KafkaJS runner honors an explicit starting offset for a partition', async 
   assert.equal(iceberg.offsets.get(0), 51n);
 });
 
+test('KafkaJS runner never writes earlier records when a configured seek is ignored', async () => {
+  for (const options of [
+    { initialOffsets: new Map([[0, 4n]]) },
+    {
+      initialOffset: 'by_duration:PT15M',
+      fetchOffsetsAtTimestamp: async () => [{ partition: 0, offset: 4n }],
+    },
+  ]) {
+    const topic = new DeterministicTopic('orders', sourceInput.topicIdentity, 1);
+    const consumer = new FakeKafkaJsConsumer(topic, topic.produce(6), [0], { ignoreSeek: true });
+    const adapter = new MemorySink('orders', []);
+    const mapped = [];
+    const sink = new KafkaLakehouseSink(sourceInput, [{
+      adapter,
+      mapRecord(entry) {
+        mapped.push(entry.offset);
+        return { offset: entry.offset };
+      },
+    }]);
+
+    await assert.rejects(runFastKafkaJsSink(consumer, sink, options), { code: 'BROKER_OFFSET_BEHIND' });
+    assert.deepEqual(consumer.seekCalls.map(({ offset }) => offset), ['4']);
+    assert.deepEqual(mapped, []);
+    assert.deepEqual(adapter.rows, []);
+    assert.deepEqual(consumer.resolved, []);
+    assert.deepEqual(consumer.commitCalls, []);
+  }
+});
+
 test('KafkaJS runner can recover a failed assignment on the next rebalance', async () => {
   const events = [];
   const topic = new DeterministicTopic('orders', 'topic-incarnation-1', 1);

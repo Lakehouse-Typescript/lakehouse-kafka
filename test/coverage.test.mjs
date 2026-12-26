@@ -27,10 +27,10 @@ import { deduplicateBatch, deduplicateRecordsWithRows } from '../dist/batch.js';
 import { KafkaLakehouseError, errorCode } from '../dist/errors.js';
 import { KafkaLakehouseSink, SinkFanoutError } from '../dist/coordinator.js';
 import {
-  hasPartitionCheckpoint,
   minimumCheckpoint,
+  needsInitialPosition,
   replaceCheckpoints,
-  sourceIdentityKey,
+  sameSourceIdentity,
   startOffset,
   updateCheckpoints,
   validateBounds,
@@ -486,9 +486,13 @@ test('offset helpers cover checkpoint, bounds, and replacement branches', () => 
   ]);
   assert.equal(minimumCheckpoint(new Map(), 0, 4n), 4n);
   assert.equal(minimumCheckpoint(checkpoints, 0), 10n);
-  assert.equal(hasPartitionCheckpoint(checkpoints, 0), true);
-  assert.equal(hasPartitionCheckpoint(checkpoints, 1), false);
-  assert.equal(sourceIdentityKey({ sourceId: 's', topicIdentity: 'i' }), 's\u0000i');
+  assert.equal(needsInitialPosition(checkpoints, 0), false);
+  assert.equal(needsInitialPosition(checkpoints, 1), true);
+  assert.equal(needsInitialPosition(new Map([...checkpoints, ['c', checkpoint('c')]]), 0), true);
+  const source = { sourceId: 's', topicIdentity: 'i' };
+  assert.equal(sameSourceIdentity(source, { ...source }), true);
+  assert.equal(sameSourceIdentity(source, { ...source, sourceId: 'other' }), false);
+  assert.equal(sameSourceIdentity(source, { ...source, topicIdentity: 'new' }), false);
   assert.equal(startOffset(checkpoints, 0, 'earliest'), 10n);
   assert.equal(startOffset(new Map(), 3, 'earliest', [{ partition: 3, low: 20n, high: 30n }]), 20n);
   assert.equal(startOffset(new Map(), 3, 'latest', [{ partition: 3, low: 20n, high: 30n }]), 30n);
@@ -1312,6 +1316,33 @@ test('Iceberg sink stops when its table is replaced under the same name', async 
   assert.equal((await restarted.writeBatch([record(0, '0')], [{ id: 0 }])).insertedRows, 1);
 });
 
+test('an unavailable Iceberg checkpoint cannot turn an uncertain commit into a skip or retry', async () => {
+  const catalog = new MemoryIcebergCatalog();
+  const failure = new Error('response lost', { cause: { icebergCode: 'COMMIT_STATE_UNKNOWN' } });
+  catalog.beforeTransactionFailures.push(failure);
+  const load = catalog.loadTableMetadata.bind(catalog);
+  let reads = 0;
+  catalog.loadTableMetadata = async () => {
+    if (++reads === 2) throw Object.assign(new Error('catalog unavailable'), { status: 503 });
+    return load();
+  };
+  const adapter = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+  let decisions = 0;
+  const sink = new KafkaLakehouseSink(sourceInput, [{ adapter, mapRecord: () => ({ id: 1 }) }], {
+    onPoisonBatch() { decisions++; return 'skip'; },
+  });
+  const retry = resolveDestinationRetry({ shouldRetry: () => true });
+  await assert.rejects(sink.processBatch([record()]), (error) => {
+    assert.ok(error instanceof SinkFanoutError);
+    assert.equal(error.statuses.get(adapter.name).error, failure);
+    assert.equal(retry.shouldRetry(error), false);
+    return true;
+  });
+  assert.equal(decisions, 0);
+  assert.deepEqual(catalog.appendCalls, []);
+  assert.equal((await adapter.checkpoint()).nextOffsets.size, 0);
+});
+
 test('Iceberg sink handles initialization, conflict retries, unknown commits, and branches', async () => {
   assert.throws(() => new IcebergSinkAdapter(new MemoryIcebergCatalog(), tableIdentifier, sourceInput, { name: ' ' }),
     (error) => error.code === 'INVALID_ARGUMENT');
@@ -1753,6 +1784,74 @@ test('KafkaJS runner seeks new partitions to timestamp lookbacks and falls back 
     initialOffset: 'by_duration:PT15M',
     fetchOffsetsAtTimestamp: async () => [{ partition: 0, offset: -2n }],
   }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('timestamp starts are cached across rebalances but refreshed for a recreated topic', async () => {
+  const consumer = new RunnerConsumer({ events: { GROUP_JOIN: 'join' } });
+  consumer.stop = undefined;
+  const sink = runnerSink();
+  const initial = await sink.resolveSource();
+  const join = () => consumer.emit('join', { payload: { memberAssignment: { orders: [0] } } });
+  consumer.runImpl = async () => {
+    await join();
+    await join();
+    sink.setSource({ ...initial, topicIdentity: 'incarnation-2' });
+    await join();
+  };
+  const lookups = [];
+  await runKafkaJsSink(consumer, sink, {
+    initialOffset: 'by_duration:PT15M',
+    fetchOffsetsAtTimestamp: async (_topic, timestamp) => {
+      lookups.push(timestamp);
+      return [{ partition: 0, offset: lookups.length === 1 ? 4n : 1n }];
+    },
+  });
+  assert.deepEqual(consumer.seeks.map(({ offset }) => offset), ['4', '4', '1']);
+  assert.equal(lookups.length, 2);
+  assert.equal(lookups[0], lookups[1]);
+});
+
+test('late lookups from the previous topic cannot change the new start offset', async () => {
+  for (const delayed of ['timestamp', 'bounds']) {
+    const consumer = new RunnerConsumer({ events: { GROUP_JOIN: 'join' } });
+    consumer.stop = undefined;
+    const sink = runnerSink();
+    const initial = await sink.resolveSource();
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    let oldTopic = true;
+    consumer.runImpl = async ({ eachBatch }) => {
+      const first = eachBatch(eachBatchPayload());
+      await started.promise;
+      oldTopic = false;
+      sink.setSource({ ...initial, topicIdentity: 'incarnation-2' });
+      await eachBatch(eachBatchPayload());
+      pending.resolve(delayed === 'timestamp'
+        ? [{ partition: 0, offset: 8n }]
+        : [{ partition: 0, low: 5n, high: 8n }]);
+      await first;
+      await consumer.emit('join', { payload: { memberAssignment: { orders: [0] } } });
+    };
+    await runKafkaJsSink(consumer, sink, {
+      initialOffset: 'by_duration:PT15M',
+      fetchOffsetsAtTimestamp: async () => {
+        if (oldTopic && delayed === 'timestamp') {
+          started.resolve();
+          return pending.promise;
+        }
+        return [{ partition: 0, offset: -1n }];
+      },
+      fetchOffsetBounds: async () => {
+        if (oldTopic) {
+          started.resolve();
+          return pending.promise;
+        }
+        return [{ partition: 0, low: 0n, high: 2n }];
+      },
+    });
+    assert.deepEqual(consumer.seeks.map(({ offset }) => offset), ['2', '2']);
+    assert.deepEqual(consumer.commits, []);
+  }
 });
 
 test('KafkaJS runner uses one timestamp cutoff across later partition assignments', async () => {
@@ -2299,6 +2398,24 @@ test('KafkaJS runner treats sink fanout failures as fatal for managed consumers'
   consumer.runImpl = async ({ eachBatch }) => eachBatch(eachBatchPayload());
   await assert.rejects(runKafkaJsSink(consumer, sink, { signal: controller.signal, maxBatchWaitMs: 0 }),
     (error) => error === fatal);
+});
+
+test('managed consumers stop on uncertain writes before KafkaJS can retry eachBatch', async () => {
+  const consumer = new RunnerConsumer();
+  const unknown = new Error('lost response', { cause: { icebergCode: 'COMMIT_STATE_UNKNOWN' } });
+  const failure = new SinkFanoutError(new Map([['sink', {
+    sink: 'sink', confirmed: false, error: unknown,
+  }]]));
+  const sink = runnerSink({ async processBatch() { throw failure; } });
+  consumer.runImpl = async ({ eachBatch }) => {
+    // KafkaJS can retry errors thrown back to its fetch loop.
+    await assert.doesNotReject(eachBatch(eachBatchPayload()));
+  };
+  await assert.rejects(runKafkaJsSink(consumer, sink, {
+    signal: new AbortController().signal, maxBatchWaitMs: 0,
+  }), (error) => error === failure);
+  assert.deepEqual(consumer.commits, []);
+  assert.equal(consumer.stopCalls, 1);
 });
 
 test('KafkaJS cleanup continues when event listeners cannot be removed', async () => {

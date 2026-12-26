@@ -2,11 +2,10 @@
 
 Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 
-Kafka sends records through topics. `lakehouse-kafka` reads those records with
-`kafka-platform` or KafkaJS and writes them to Iceberg tables, Delta Lake
-tables, or both. Each table writer saves the last Kafka position with the rows
-it wrote. After a restart, it resumes from that position and skips rows already
-saved.
+`lakehouse-kafka` reads Kafka topics with `kafka-platform` or KafkaJS and
+writes to Iceberg tables, Delta Lake tables, or both. Each table saves its
+Kafka offsets with the rows it writes. After a restart, the writer uses
+those offsets to skip rows already saved.
 
 [Quick start](#quick-start-iceberg) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
 
@@ -21,11 +20,10 @@ flowchart TD
   R --> S
 ```
 
-Each table writer saves a checkpoint: the last Kafka position saved with that
-table. The consumer group offset advances after every selected table saves its
-rows.
+Each table checkpoint stores the next Kafka offset to read for each partition.
+The consumer group offset advances after every selected table saves its rows.
 
-| Table format | Where the last processed position is saved |
+| Table format | Where the checkpoint is saved |
 | --- | --- |
 | Iceberg | In the same table commit as the rows. |
 | Delta Lake | In transaction markers saved in the table. |
@@ -202,8 +200,15 @@ setting for a local REST catalog.
 
 ## Configure the consumer
 
-Choose where the consumer starts, how often it writes, and how it resumes after
-an error. See the [configuration guide](docs/configuration.md) for each option.
+For a new partition, the runner starts at the earliest retained record by
+default. Set `initialOffsets: new Map([[0, 4n]])` to start partition 0 at
+offset 4. If Kafka still fetches from offset 0 after the seek, the runner
+stops with `BROKER_OFFSET_BEHIND` before writing or committing that batch.
+
+For a time window, use `initialOffset: 'by_duration:PT15M'` with the
+[timestamp and bounds lookups](docs/configuration.md#choose-where-reading-starts).
+The runner keeps the same cutoff time across rebalances. After an approved
+topic reset, it looks up offsets again for the new topic identity.
 
 ## Read a partially confirmed batch
 
@@ -223,6 +228,12 @@ function pendingSinks(error) {
 In this example only Delta is pending. Keep the source offset at the last
 position confirmed by both sinks. On replay, use the persisted checkpoints
 to identify the rows each sink still needs.
+
+If Iceberg reports `COMMIT_STATE_UNKNOWN`, the sink checks whether the table
+checkpoint covers the batch. If that read fails, the original commit error
+stays in the sink status. The runner leaves the group offset unchanged and
+skips both automatic retries and `onPoisonBatch`. Check the table checkpoint
+before restarting.
 
 ## Read progress after a batch
 

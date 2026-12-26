@@ -11,11 +11,12 @@ import { SinkFanoutError, type KafkaLakehouseSink, type FanoutResult } from './c
 import { createBatchBuffer } from './kafka-batch-buffer.js';
 import { createKafkaOffsetCommitter } from './kafka-offset-committer.js';
 import { KafkaPartitionProgress } from './kafka-partition-progress.js';
+import { hasUnknownWriteOutcome } from './write-outcome.js';
 import {
-  hasPartitionCheckpoint,
   minimumCheckpoint,
+  needsInitialPosition,
   replaceCheckpoints,
-  sourceIdentityKey,
+  sameSourceIdentity,
   startOffset,
   validateBounds,
 } from './kafka-offsets.js';
@@ -317,6 +318,8 @@ const FATAL_RUNNER_ERROR_CODES = new Set([
 ]);
 
 function isFatalRunnerError(error: unknown): boolean {
+  // Managed clients can retry errors thrown back to their fetch loop.
+  if (hasUnknownWriteOutcome(error)) return true;
   if (error instanceof SinkFanoutError) {
     return [...error.statuses.values()].some(({ error: sinkError }) =>
       isFatalRunnerError(sinkError));
@@ -532,17 +535,17 @@ export async function runKafkaSink(
       force: boolean,
       assignedPartitions: readonly number[],
     ): Promise<readonly OffsetBounds[] | undefined> => {
+      const lookupSource = source;
       const partitionScope = new Set(assignedPartitions);
       if (initialOffset.startsWith('by_duration:')) {
         const missingOffsets = assignedPartitions.filter((partition) =>
           !initialTimestampOffsets.has(partition) &&
           options.initialOffsets?.has(partition) !== true &&
-          (!hasPartitionCheckpoint(currentCheckpoints, partition) ||
-            [...currentCheckpoints.values()].some(({ nextOffsets }) => !nextOffsets.has(partition))));
+          needsInitialPosition(currentCheckpoints, partition));
         if (missingOffsets.length > 0) {
-          const offsets = timestampOffsetsByPartition(
-            await options.fetchOffsetsAtTimestamp!(source.topic, initialTimestamp!),
-          );
+          const response = await options.fetchOffsetsAtTimestamp!(source.topic, initialTimestamp!);
+          if (!sameSourceIdentity(source, lookupSource)) return undefined;
+          const offsets = timestampOffsetsByPartition(response);
           for (const partition of missingOffsets) {
             const offset = offsets.get(partition);
             if (offset === undefined) {
@@ -581,6 +584,7 @@ export async function runKafkaSink(
       };
       try {
         const bounds = await request.promise;
+        if (!sameSourceIdentity(source, lookupSource)) return undefined;
         if (pendingBoundsRequest === request) {
           currentBounds = bounds;
           boundsRefreshedAt = Date.now();
@@ -686,7 +690,7 @@ export async function runKafkaSink(
         }
         const latest = await sink.resolveSource();
         sourceIdentityCheckedAt = Date.now();
-        if (latest.sourceId === source.sourceId && latest.topicIdentity === source.topicIdentity) {
+        if (sameSourceIdentity(source, latest)) {
           source = latest;
           return false;
         }
@@ -700,6 +704,10 @@ export async function runKafkaSink(
         }
         source = latest;
         replaceCheckpoints(currentCheckpoints, checkpoints);
+        // The timestamp cutoff is fixed for this run, but offsets belong to
+        // one topic identity, including a no-match fallback to the log end.
+        initialTimestampOffsets.clear();
+        pendingBoundsRequest = undefined;
         currentBounds = undefined;
         boundsRefreshedAt = 0;
         if (joiningPartitions !== undefined) {
@@ -849,9 +857,9 @@ export async function runKafkaSink(
           if (!isRunning() || isStale()) {
             return;
           }
-          const batchSourceKey = sourceIdentityKey(source);
+          const batchSource = source;
           const isBatchCurrent = () => isRunning() && !isStale() &&
-            sourceIdentityKey(source) === batchSourceKey;
+            sameSourceIdentity(source, batchSource);
           if (batch.topic !== source.topic) {
             throw new KafkaLakehouseError(
               'INVALID_ARGUMENT',
@@ -863,7 +871,6 @@ export async function runKafkaSink(
           if (!isBatchCurrent()) {
             return;
           }
-          const partitionHasCheckpoint = hasPartitionCheckpoint(currentCheckpoints, batch.partition);
           const assignedStart = partitionProgress.assignmentStart(batch.partition) ??
             startOffset(
               currentCheckpoints,
@@ -873,9 +880,7 @@ export async function runKafkaSink(
               options.initialOffsets?.get(batch.partition),
               initialTimestampOffsets,
             );
-          const safeStart = partitionHasCheckpoint
-            ? minimumCheckpoint(currentCheckpoints, batch.partition, assignedStart)
-            : assignedStart;
+          const safeStart = minimumCheckpoint(currentCheckpoints, batch.partition, assignedStart);
           const seekToSafeStart = (): boolean => {
             if (partitionProgress.hasSought(batch.partition, safeStart)) {
               return false;
@@ -888,7 +893,8 @@ export async function runKafkaSink(
             });
             return true;
           };
-          if (!partitionHasCheckpoint && initialOffset === 'latest' && fetchedOffset < safeStart) {
+          // A sink without a checkpoint cannot deduplicate pre-start records.
+          if (fetchedOffset < safeStart && needsInitialPosition(currentCheckpoints, batch.partition)) {
             if (seekToSafeStart()) {
               return;
             }

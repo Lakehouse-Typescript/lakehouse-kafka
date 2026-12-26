@@ -9,7 +9,7 @@ written, and how a pipeline resumes after a restart.
 - An **offset** is a record's position in one partition.
 - A **consumer group** lets Kafka share topic partitions among consumers.
 - A **sink** writes records to one Iceberg or Delta Lake table.
-- A **checkpoint** is the last Kafka position a sink saved with its table data.
+- A **checkpoint** stores the next offset to read in each partition with the table data.
 
 ## Choose where reading starts
 
@@ -25,7 +25,9 @@ same feature through its admin client.
 
 Use days, hours, minutes, or seconds in a duration; fractional seconds are
 supported. The runner calculates the timestamp once, so partitions assigned
-later use the same lookback point.
+later use the same lookback point. After a topic identity change, it resolves
+the timestamp against the new topic, including partitions that previously
+started at the end of the log.
 
 The Kafka Platform consumer, KafkaJS consumer, and Iceberg and Delta sinks are
 independent adapters. Install one consumer and one sink to run a single-format
@@ -38,6 +40,12 @@ explicit `initialOffsets` entry. Saved checkpoints and explicit starting
 offsets keep their established precedence. When the lookback is later than all
 records in a partition, `fetchOffsetBounds` supplies that partition's current
 end offset.
+
+If any sink lacks a checkpoint for a partition, the runner checks the fetch
+position against the earliest position needed across sinks. A fetch below
+that position triggers a seek. If Kafka still fetches from an earlier offset
+after the seek, the runner raises `BROKER_OFFSET_BEHIND` before mapping any
+records or committing the batch.
 
 ```ts
 await runKafkaClientSink(kafka, sink, {
@@ -60,7 +68,7 @@ await runKafkaJsSink(consumer, sink, {
 
 | Setting | Meaning |
 | --- | --- |
-| `maxBatchWaitMs` | Maximum time to wait before writing a batch. The default is 60 seconds. A lower value writes sooner and creates commits more often. |
+| `maxBatchWaitMs` | Maximum time to wait before writing a batch. The default is 1,000 ms. A lower value writes sooner and creates commits more often. |
 | `maxBufferedRecords` | Target number of buffered records. The default is 5,000; one Kafka batch can be larger. |
 | `mappingConcurrency` | Maximum simultaneous record mappings across sinks. Set it in `KafkaLakehouseSink` options. The default is 64. |
 | `destinationRetry` | Retry temporary destination failures with exponential backoff. Retries continue until shutdown by default; set `maxRetries` to limit them. |
@@ -70,11 +78,9 @@ await runKafkaJsSink(consumer, sink, {
 The runner flushes when it reaches `maxBufferedRecords` or when
 `maxBatchWaitMs` elapses, whichever comes first. The timer starts when the first
 Kafka batch is buffered. A Kafka batch can take the record count past the
-configured threshold. For a steady input rate of 24 records every 20 seconds,
-the 60-second default can combine about 72 records per write when arrivals are
-evenly spaced. With a 500 ms wait, batches arriving more than 500 ms apart can
-be written separately. Burst-shaped traffic can combine records differently,
-so use observed batch sizes and freshness needs to choose the wait.
+configured threshold. With a 500 ms wait, batches arriving more than 500 ms
+apart can be written separately. Use observed batch sizes and freshness
+needs to choose the wait.
 
 When a run processes a bounded set of records, it may finish below the record
 threshold. Set a shorter wait if that final batch should reach the table sooner:
@@ -234,11 +240,10 @@ consumer polls during table writes. Increase it for batches that take longer;
 static members pause heartbeats at expiry and Kafka manages their session
 gracefully.
 
-`maxPollRecords` defaults to `500`, matching Kafka's `max.poll.records`. It
-sets the maximum number of records returned in one poll across assigned
-partitions. Kafka Platform retains fetched records for later polls, keeping the
-sink's input batches predictable while its `maxBufferedRecords` setting controls
-how many records the runner holds before writing.
+`runKafkaClientSink` sets `maxPollRecords` to `maxBufferedRecords` (5,000 by
+default), capped at 20,000. Set `consumerOptions.maxPollRecords` to override
+the poll size across assigned partitions. Kafka Platform retains additional
+records for later polls.
 
 ```ts
 await runKafkaClientSink(kafka, sink, {
