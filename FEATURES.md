@@ -8,6 +8,7 @@
 ## Save progress with data
 
 - Commit Iceberg checkpoints alongside the rows and store Delta positions in transaction markers.
+- [Publish multiple Iceberg tables and their checkpoints in one catalog transaction](README.md#commit-multiple-iceberg-tables-together).
 - Advance the consumer group offset once all selected tables confirm their writes.
 
 ## Recover a partial batch

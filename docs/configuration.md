@@ -135,6 +135,39 @@ against Kafka, provide `fetchOffsetBounds`; the KafkaJS adapter includes
 partition in each batch, so a longer batch wait also reduces the number of
 Delta commits.
 
+## Atomic Iceberg writes
+
+The regular `KafkaLakehouseSink` constructor commits destinations independently.
+Choose [`KafkaLakehouseSink.atomicIceberg`](../README.md#commit-multiple-iceberg-tables-together)
+to publish multiple Iceberg tables in a single catalog transaction. It returns
+a sink that works with `runKafkaClientSink`, `runKafkaJsSink`, and `processBatch`.
+
+- Pass one transactional catalog, such as `SQLiteCatalog` or a `RestCatalog`
+  whose server advertises `POST /v1/{prefix}/transactions/commit`. A catalog
+  without multi-table support fails the batch. There is no fallback to separate
+  writes. Use the regular constructor for Delta or mixed catalogs.
+- Declare at least two distinct tables. Give each a unique progress `name`,
+  a table `identifier`, and a `mapRecord` function. Each table can use its own
+  `branch`, `initialization`, and `acceptTopicReset` settings. A table can
+  appear only once, including when targeting different branches.
+- Returning `undefined` filters a row for that table only. Even a table that
+  filters every record saves its checkpoint. For mapping errors,
+  `onPoisonBatch` can quarantine a record across all tables. A transaction
+  error always fails the batch and cannot be skipped by this callback.
+- Set `conflictRetries` on the group. Each retry (four by default) opens a fresh
+  transaction and checks every table's checkpoint and writer epoch. A writer
+  that already saved some records prevents those records from being appended
+  twice. The runner's `destinationRetry` setting still applies to temporary
+  failures after the transaction retries run out.
+
+The catalog commits all staged table changes together. Kafka group offset
+commits are a separate step. If a process stops between those steps, restart
+with the same source identity and tables. The runner resumes from durable
+table checkpoints. After an unknown commit result the sink reports success
+only if it can verify every table covers the batch. In this case it reports
+zero newly inserted rows because the original row counts are uncertain.
+Otherwise it raises `SinkFanoutError` and leaves the group offset unchanged.
+
 ## Retry table commits
 
 Iceberg and Delta sink adapters retry concurrent table commit conflicts. Set

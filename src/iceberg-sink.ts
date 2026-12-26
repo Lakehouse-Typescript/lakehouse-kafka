@@ -3,9 +3,11 @@ import {
   assertRecordsMatchTopic,
   candidatesAfterCheckpoint,
   deduplicateCandidates,
+  type DeduplicatedCandidate,
 } from './batch.js';
 import {
   checkpointFromPersisted,
+  icebergHead,
   readIcebergCheckpoint,
 } from './iceberg-checkpoint.js';
 import { mergeNextOffsets, offsetBigInt, sortedOffsetObject } from './offset-utils.js';
@@ -24,6 +26,7 @@ import type {
   CommitResult,
   IcebergCatalogLike,
   IcebergLocalCatalogLike,
+  IcebergLocalTableLike,
   IcebergTableIdentifier,
   IcebergTransactionLike,
   KafkaRecord,
@@ -48,6 +51,17 @@ export interface IcebergSinkOptions extends SinkAdapterOptions {
   readonly branch?: string;
 }
 
+export function localTransaction(initial: IcebergLocalTableLike): IcebergTransactionLike {
+  let table = initial;
+  return {
+    get table() { return table; },
+    async append(rows, options) { table = await table.append(rows, options); },
+    async updateProperties(updates, removals) {
+      table = await table.updateProperties(updates, removals);
+    },
+  };
+}
+
 function normalizeCatalog(catalog: IcebergCatalogLike | IcebergLocalCatalogLike): IcebergCatalogLike {
   if ('loadTableMetadata' in catalog) return catalog;
   return {
@@ -57,14 +71,7 @@ function normalizeCatalog(catalog: IcebergCatalogLike | IcebergLocalCatalogLike)
     },
     async transaction(identifier, work) {
       return catalog.transaction([identifier], async (transaction) => {
-        let table = transaction.table(identifier);
-        await work({
-          get table() { return table; },
-          async append(rows, options) { table = await table.append(rows, options); },
-          async updateProperties(updates, removals) {
-            table = await table.updateProperties(updates, removals);
-          },
-        });
+        await work(localTransaction(transaction.table(identifier)));
       });
     },
   };
@@ -144,7 +151,7 @@ function persistedFromMetadata(
   return undefined;
 }
 
-function covers(
+export function covers(
   checkpoint: SinkCheckpoint,
   records: readonly KafkaRecord[],
 ): boolean {
@@ -218,6 +225,90 @@ export class IcebergSinkAdapter {
     return { persisted, checkpoint, reset };
   }
 
+  /** @internal Stage this table in the caller's transaction without publishing it. */
+  async stageBatch(
+    transaction: IcebergTransactionLike,
+    candidates: readonly DeduplicatedCandidate<Record<string, unknown>>[],
+    epoch: bigint,
+    resolved: ResolvedKafkaSource,
+    commitId: string,
+    mappedFrom?: SinkCheckpoint,
+  ): Promise<CommitResult & { readonly changed: boolean }> {
+    const { persisted, checkpoint: previous, reset } = await this.checkpointStateForMetadata(
+      resolved,
+      transaction.table.metadata,
+    );
+    const fenceError = writerEpochError(epoch, previous.writerEpoch);
+    if (fenceError) {
+      throw fenceError;
+    }
+    const startOffsets = reset ? new Map<number, bigint>() : previous.nextOffsets;
+    if (mappedFrom && candidates.some(({ record }) =>
+      (startOffsets.get(record.partition) ?? 0n) < (mappedFrom.nextOffsets.get(record.partition) ?? 0n))) {
+      throw new KafkaLakehouseError('OFFSET_REGRESSION', `Checkpoint for ${this.name} moved back during mapping`);
+    }
+    const accepted = candidatesAfterCheckpoint(candidates, startOffsets);
+    const newCandidates = reset ? accepted : accepted.filter(({ record }) =>
+      !isPickedOffset(previous, record.partition, offsetBigInt(record.offset)));
+    if (mappedFrom?.pickedOffsets && newCandidates.some(({ record }) =>
+      isPickedOffset(mappedFrom, record.partition, offsetBigInt(record.offset)))) {
+      throw new KafkaLakehouseError('OFFSET_REGRESSION', `Picked offset for ${this.name} disappeared during mapping`);
+    }
+    if (newCandidates.length === 0) {
+      return { checkpoint: previous, insertedRows: 0, commitId, changed: false };
+    }
+    const nextOffsets = mergeNextOffsets(
+      startOffsets,
+      newCandidates.map(({ record }) => record),
+    );
+    const pendingOffsets = reconcileOffsetRanges(nextOffsets, reset ? [] : persisted?.pendingOffsets ?? []);
+    const nextCheckpoint: PersistedCheckpoint = {
+      topicIdentity: resolved.topicIdentity,
+      nextOffsets: sortedOffsetObject(nextOffsets),
+      writerEpoch: epoch.toString(),
+      commitId,
+      ...(pendingOffsets.length > 0 && { pendingOffsets }),
+    };
+    const acceptedRows = newCandidates
+      .filter(({ row }) => row !== SKIPPED_ROW)
+      .map(({ row }) => row as Record<string, unknown>);
+    const summary = JSON.stringify({
+      ...nextCheckpoint,
+      batchOffsets: batchOffsetRanges(newCandidates.map(({ record }) => record)),
+    });
+    await transaction.append(
+      acceptedRows,
+      {
+        ...(this.branch !== 'main' && { branch: this.branch }),
+        ...(acceptedRows.length === 0 && { commitEmpty: true }),
+        snapshotSummary: {
+          [icebergCheckpointKey(resolved)]: summary,
+          'kafka.lakehouse-ts.commit-id': commitId,
+          'kafka.lakehouse-ts.writer-epoch': epoch.toString(),
+        },
+      },
+    );
+    // Reject a client that silently ignores an empty append while the
+    // multi-table transaction can still roll back all its drafts.
+    if (mappedFrom && acceptedRows.length === 0) {
+      const metadata = transaction.table.metadata;
+      const head = icebergHead(metadata, this.branch);
+      const snapshot = metadata.snapshots?.find((entry) => BigInt(entry['snapshot-id']) === head);
+      if (snapshot?.summary?.[icebergCheckpointKey(resolved)] !== summary) {
+        throw new KafkaLakehouseError('INVALID_CHECKPOINT', `Missing empty checkpoint for ${this.name}`);
+      }
+    }
+    await transaction.updateProperties({
+      [icebergTableCheckpointKey(resolved, this.branch)]: JSON.stringify(nextCheckpoint),
+    });
+    return {
+      checkpoint: checkpointFromPersisted(this.name, nextCheckpoint),
+      insertedRows: acceptedRows.length,
+      commitId,
+      changed: true,
+    };
+  }
+
   async writeBatch(
     records: readonly KafkaRecord[],
     inputRows: readonly unknown[],
@@ -238,59 +329,11 @@ export class IcebergSinkAdapter {
         await this.catalog.transaction(
           this.identifier,
           async (transaction: IcebergTransactionLike) => {
-            const { persisted, checkpoint: previous, reset } = await this.checkpointStateForMetadata(
-              resolved,
-              transaction.table.metadata,
-            );
-            const fenceError = writerEpochError(epoch, previous.writerEpoch);
-            if (fenceError) {
-              throw fenceError;
+            const staged = await this.stageBatch(transaction, candidates, epoch, resolved, commitId);
+            if (staged.changed) {
+              insertedRows = staged.insertedRows;
+              committedCheckpoint = staged.checkpoint;
             }
-            const startOffsets = reset ? new Map<number, bigint>() : previous.nextOffsets;
-            const accepted = candidatesAfterCheckpoint(candidates, startOffsets);
-            if (accepted.length === 0) {
-              return;
-            }
-            const newCandidates = reset ? accepted : accepted.filter(({ record }) =>
-              !isPickedOffset(previous, record.partition, offsetBigInt(record.offset)));
-            if (newCandidates.length === 0) {
-              return;
-            }
-            const nextOffsets = mergeNextOffsets(
-              startOffsets,
-              newCandidates.map(({ record }) => record),
-            );
-            const pendingOffsets = reconcileOffsetRanges(nextOffsets, reset ? [] : persisted?.pendingOffsets ?? []);
-            const nextCheckpoint: PersistedCheckpoint = {
-              topicIdentity: resolved.topicIdentity,
-              nextOffsets: sortedOffsetObject(nextOffsets),
-              writerEpoch: epoch.toString(),
-              commitId,
-              ...(pendingOffsets.length > 0 && { pendingOffsets }),
-            };
-            const acceptedRows = newCandidates
-              .filter(({ row }) => row !== SKIPPED_ROW)
-              .map(({ row }) => row as Record<string, unknown>);
-            await transaction.append(
-              acceptedRows,
-              {
-                ...(this.branch !== 'main' && { branch: this.branch }),
-                ...(acceptedRows.length === 0 && { commitEmpty: true }),
-                snapshotSummary: {
-                  [icebergCheckpointKey(resolved)]: JSON.stringify({
-                    ...nextCheckpoint,
-                    batchOffsets: batchOffsetRanges(newCandidates.map(({ record }) => record)),
-                  }),
-                  'kafka.lakehouse-ts.commit-id': commitId,
-                  'kafka.lakehouse-ts.writer-epoch': epoch.toString(),
-                },
-              },
-            );
-            await transaction.updateProperties({
-              [icebergTableCheckpointKey(resolved, this.branch)]: JSON.stringify(nextCheckpoint),
-            });
-            insertedRows = acceptedRows.length;
-            committedCheckpoint = checkpointFromPersisted(this.name, nextCheckpoint);
           },
           { retries: 0 },
         );

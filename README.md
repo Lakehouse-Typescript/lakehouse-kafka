@@ -156,6 +156,41 @@ off Kafka auto-commit, and closes that consumer when the signal aborts. The
 shared `KafkaClient` stays available for other application work. To use KafkaJS,
 create a KafkaJS consumer and pass it to `runKafkaJsSink` instead.
 
+### Commit multiple Iceberg tables together
+
+Use `KafkaLakehouseSink.atomicIceberg` when readers should see related updates
+together. For example, write every order to one table and keep an audit trail
+of tombstones in another. Both tables must belong to the same catalog and
+support multi-table transactions.
+
+Reuse `source`, `catalog`, and `decodeValue` from the quick start. Create
+`bronze.order_deletes` with `kafka_partition` and `kafka_offset` columns.
+
+```ts
+const atomicSink = KafkaLakehouseSink.atomicIceberg(source, catalog, [
+  {
+    name: 'orders',
+    identifier: { namespace: ['bronze'], name: 'orders' },
+    mapRecord: (record) => ({
+      kafka_partition: record.partition,
+      kafka_offset: BigInt(record.offset),
+      value: decodeValue(record.value),
+    }),
+  },
+  {
+    name: 'deletes',
+    identifier: { namespace: ['bronze'], name: 'order_deletes' },
+    mapRecord: (record) => record.value === null
+      ? { kafka_partition: record.partition, kafka_offset: BigInt(record.offset) }
+      : undefined,
+  },
+], { writerEpoch: 1n, conflictRetries: 4 });
+```
+
+Pass `atomicSink` to either runner in place of `sink`. Each batch publishes
+the rows and both table checkpoints in one catalog transaction. The Kafka
+group offset advances afterward. See [atomic writes and recovery](docs/configuration.md#atomic-iceberg-writes).
+
 ### Add Delta Lake
 
 Open a Delta table and create a `DeltaSinkAdapter` for it. Add it to the sink

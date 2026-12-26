@@ -1,3 +1,4 @@
+import { AtomicIcebergWriter, type AtomicIcebergCatalog, type AtomicIcebergTable } from './atomic-iceberg.js';
 import { SinkFanoutError, unconfirmedProgress } from './error-definitions.js';
 export { SinkFanoutError } from './error-definitions.js';
 import { KafkaLakehouseError } from './errors.js';
@@ -65,6 +66,13 @@ export interface KafkaLakehouseSinkOptions {
   readonly writerEpoch?: bigint;
   readonly mappingConcurrency?: number;
   readonly onPoisonBatch?: (failure: PoisonBatchFailure) => 'retry' | 'skip' | Promise<'retry' | 'skip'>;
+}
+
+export interface AtomicIcebergSinkOptions extends KafkaLakehouseSinkOptions {
+  /** In atomic mode only record mapping failures are eligible for quarantine. */
+  readonly onPoisonBatch?: NonNullable<KafkaLakehouseSinkOptions['onPoisonBatch']>;
+  /** Retries of the entire transaction after a catalog conflict. Defaults to 4. */
+  readonly conflictRetries?: number;
 }
 
 export interface PoisonBatchFailure {
@@ -162,13 +170,27 @@ function safeOffsetsFor(
   return safeOffsets;
 }
 
-/** Coordinates independent sink commits and reports the safe Kafka offset. */
+/** Coordinates lakehouse commits and reports the safe Kafka offset. */
 export class KafkaLakehouseSink {
   private readonly sinkList: readonly SinkBinding[];
   private readonly writerEpoch: bigint;
   private readonly mappingConcurrency: number;
   private readonly onPoisonBatch: KafkaLakehouseSinkOptions['onPoisonBatch'];
   private latestStatuses = new Map<string, SinkProgress>();
+  private atomicWriter?: AtomicIcebergWriter;
+
+  /** Publish rows and checkpoints for all specified Iceberg tables in one catalog commit. */
+  static atomicIceberg(
+    source: KafkaSource,
+    catalog: AtomicIcebergCatalog,
+    tables: readonly AtomicIcebergTable[],
+    options: AtomicIcebergSinkOptions = {},
+  ): KafkaLakehouseSink {
+    const writer = new AtomicIcebergWriter(source, catalog, tables, options.conflictRetries ?? 4);
+    const sink = new KafkaLakehouseSink(source, writer.bindings, options);
+    sink.atomicWriter = writer;
+    return sink;
+  }
 
   constructor(
     private readonly source: KafkaSource,
@@ -305,11 +327,20 @@ export class KafkaLakehouseSink {
     return attempts;
   }
 
-  private writeBatchToSinks(
+  private async writeBatchToSinks(
     records: readonly KafkaRecord[],
     rowsBySink: ReadonlyMap<string, readonly unknown[]>,
     source: ResolvedKafkaSource,
+    before: ReadonlyMap<string, SinkCheckpoint>,
   ): Promise<SinkWriteAttempt[]> {
+    if (this.atomicWriter) {
+      try {
+        const results = await this.atomicWriter.writeBatch(records, rowsBySink, this.writerEpoch, source, before);
+        return results.map((value) => ({ status: 'fulfilled', value }));
+      } catch (reason) {
+        return this.sinkList.map(() => ({ status: 'rejected', reason }));
+      }
+    }
     return Promise.allSettled(this.sinkList.map(({ adapter }) =>
       adapter.writeBatch(records, rowsBySink.get(adapter.name)!, this.writerEpoch, source)));
   }
@@ -491,13 +522,15 @@ export class KafkaLakehouseSink {
       }
     }
 
-    let attempts = await this.writeBatchToSinks(pending, rowsBySink, source);
+    let attempts = await this.writeBatchToSinks(pending, rowsBySink, source, before);
     let statuses = await this.statusesFromWrites(attempts, target, before, source);
     let unconfirmed = unconfirmedProgress(statuses);
     if (unconfirmed.some(({ error }) => hasUnknownWriteOutcome(error))) {
       this.failBatch(statuses);
     }
-    if (unconfirmed.length > 0 && !skipped) {
+    // A transaction failure does not identify a bad record. Never turn a
+    // failed atomic commit into a checkpoint-only commit via onPoisonBatch.
+    if (unconfirmed.length > 0 && !skipped && !this.atomicWriter) {
       this.latestStatuses = statuses;
       const failures = unconfirmed.map(({ sink, error }) => ({
         sink,
@@ -509,6 +542,7 @@ export class KafkaLakehouseSink {
           pending,
           this.skippedRowsFor(pending),
           source,
+          before,
         );
         statuses = await this.statusesFromWrites(attempts, target, before, source);
         unconfirmed = unconfirmedProgress(statuses);
