@@ -1138,6 +1138,76 @@ test('coordinator skips mapping records already durable at one sink', async () =
   assert.equal(result.safeOffsets.get(0), 2n);
 });
 
+for (const name of ['iceberg', 'delta']) {
+  test(`fanout stops when the ${name} checkpoint rolls back during a conflict retry`, async () => {
+    const catalog = new MemoryIcebergCatalog();
+    const table = new MemoryDeltaTable();
+    const iceberg = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+    const delta = new DeltaSinkAdapter(table, sourceInput);
+    const records = [record(), record(0, '1')];
+    const mapRecord = ({ offset }) => ({ offset });
+    let decisions = 0;
+    const sink = new KafkaLakehouseSink(sourceInput, [
+      { adapter: iceberg, mapRecord }, { adapter: delta, mapRecord },
+    ], { onPoisonBatch() { decisions++; return 'skip'; } });
+
+    // One sink is ahead, so the coordinator skips mapping offset 0 for it.
+    const ahead = name === 'iceberg' ? iceberg : delta;
+    await ahead.writeBatch([records[0]], [mapRecord(records[0])]);
+    catalog.appendCalls.length = 0;
+    if (name === 'iceberg') {
+      catalog.transaction = async () => {
+        delete catalog.transaction;
+        catalog.metadata = new MemoryIcebergCatalog().metadata;
+        throw Object.assign(new Error('rollback'), { code: 'COMMIT_CONFLICT' });
+      };
+    } else {
+      table.append = async () => {
+        delete table.append;
+        table.state = new MemoryDeltaTable().state;
+        throw Object.assign(new Error('rollback'), { code: 'DELTA_COMMIT_CONFLICT' });
+      };
+    }
+
+    await assert.rejects(sink.processBatch(records), (error) => {
+      assert.ok(error instanceof SinkFanoutError);
+      assert.equal(error.statuses.get(name).error.code, 'OFFSET_REGRESSION');
+      assert.equal(resolveDestinationRetry({ shouldRetry: () => true }).shouldRetry(error), false);
+      return true;
+    });
+    assert.equal(decisions, 0);
+    assert.equal((await ahead.checkpoint()).nextOffsets.size, 0);
+    assert.equal(name === 'iceberg' ? catalog.appendCalls.length : table.state.rows.length, 0);
+
+    const replay = await sink.processBatch(records);
+    assert.equal(replay.safeOffsets.get(0), 2n);
+    assert.deepEqual(table.state.rows, records.map(mapRecord));
+    assert.deepEqual(catalog.appendCalls.flatMap(({ rows }) => rows), records.map(mapRecord));
+  });
+}
+
+test('fanout rejects an Iceberg cherry-pick that disappears during mapping', async () => {
+  const key = icebergCheckpointKey(await resolveSource(sourceInput));
+  const catalog = new MemoryIcebergCatalog({
+    'current-snapshot-id': 1n,
+    snapshots: [{ 'snapshot-id': 1n, summary: {
+      [key]: persisted({ pendingOffsets: [[0, '1', '2']] }),
+    } }],
+  });
+  const adapter = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+  const sink = new KafkaLakehouseSink(sourceInput, [{
+    adapter,
+    mapRecord({ offset }) {
+      assert.equal(offset, '0');
+      catalog.metadata = new MemoryIcebergCatalog().metadata;
+      return { offset };
+    },
+  }]);
+  await assert.rejects(sink.processBatch([record(), record(0, '1')]),
+    error => error.statuses.get(adapter.name).error.code === 'OFFSET_REGRESSION');
+  assert.deepEqual(catalog.appendCalls, []);
+});
+
 test('coordinator skips a poison record across sinks after explicit approval', async () => {
   const records = Array.from({ length: 11 }, (_, index) => record(0, index));
   const writes = [];

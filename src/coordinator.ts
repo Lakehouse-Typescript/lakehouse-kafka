@@ -8,7 +8,7 @@ import { resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { isPickedOffset } from './iceberg-offset-ranges.js';
 import { writerEpochError } from './sink-utils.js';
-import { hasUnknownWriteOutcome } from './write-outcome.js';
+import { requiresCheckpointReview } from './write-outcome.js';
 import type {
   KafkaRecord,
   KafkaSource,
@@ -342,7 +342,9 @@ export class KafkaLakehouseSink {
       }
     }
     return Promise.allSettled(this.sinkList.map(({ adapter }) =>
-      adapter.writeBatch(records, rowsBySink.get(adapter.name)!, this.writerEpoch, source)));
+      adapter.writeBatch(
+        records, rowsBySink.get(adapter.name)!, this.writerEpoch, source, before.get(adapter.name),
+      )));
   }
 
   private async statusesFromWrites(
@@ -525,7 +527,7 @@ export class KafkaLakehouseSink {
     let attempts = await this.writeBatchToSinks(pending, rowsBySink, source, before);
     let statuses = await this.statusesFromWrites(attempts, target, before, source);
     let unconfirmed = unconfirmedProgress(statuses);
-    if (unconfirmed.some(({ error }) => hasUnknownWriteOutcome(error))) {
+    if (unconfirmed.some(({ error }) => requiresCheckpointReview(error))) {
       this.failBatch(statuses);
     }
     // A transaction failure does not identify a bad record. Never turn a

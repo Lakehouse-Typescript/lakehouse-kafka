@@ -49,6 +49,11 @@ export function hasUnknownWriteOutcome(error: unknown): boolean {
   return hasWriteOutcome(error, 'COMMIT_STATE_UNKNOWN', 'FILE_WRITE_STATE_UNKNOWN');
 }
 
+// Retrying or skipping the current batch could advance past missing records.
+export function requiresCheckpointReview(error: unknown): boolean {
+  return hasUnknownWriteOutcome(error) || hasWriteOutcome(error, 'OFFSET_REGRESSION');
+}
+
 export function hasAbortCause(error: unknown): boolean {
   return containsError(error, (current) => {
     const name = errorProperty(current, 'name');

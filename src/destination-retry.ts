@@ -1,6 +1,6 @@
 import { KafkaLakehouseError } from './errors.js';
 import { SinkFanoutError } from './coordinator.js';
-import { errorProperty as property, hasAbortCause, hasUnknownWriteOutcome } from './write-outcome.js';
+import { errorProperty as property, hasAbortCause, requiresCheckpointReview } from './write-outcome.js';
 
 export interface DestinationRetryOptions {
   /** Retries after the first attempt. Omit to retry transient failures until the runner stops. */
@@ -112,7 +112,7 @@ function hasNonRetryableCondition(error: unknown, seen = new Set<object>()): boo
     }
   }
 
-  if (hasAbortCause(error) || hasUnknownWriteOutcome(error)) {
+  if (hasAbortCause(error) || requiresCheckpointReview(error)) {
     return true;
   }
 

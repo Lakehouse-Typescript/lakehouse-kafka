@@ -64,6 +64,8 @@ export interface SinkAdapter {
     rows: readonly unknown[],
     writerEpoch: bigint,
     source: ResolvedKafkaSource,
+    /** Checkpoint used to skip mapping covered records. Recheck it before committing. */
+    mappedFrom?: SinkCheckpoint,
   ): Promise<CommitResult>;
 }
 

@@ -234,6 +234,12 @@ In this example only Delta is pending. Keep the source offset at the last
 position confirmed by both sinks. On replay, use the persisted checkpoints
 to identify the rows each sink still needs.
 
+If an Iceberg or Delta checkpoint moves backward between mapping and
+writing a partition, the sink reports `OFFSET_REGRESSION`. This also
+applies when a cherry-picked Iceberg offset used during mapping disappears.
+The runner stops without retrying or calling `onPoisonBatch` for this error.
+Reload the table checkpoints and replay from the earliest missing offset.
+
 If Iceberg reports `COMMIT_STATE_UNKNOWN`, the sink checks whether the table
 checkpoint covers the batch. If verification also reports an error, the
 sink status preserves the original commit error. The runner leaves the group offset unchanged and

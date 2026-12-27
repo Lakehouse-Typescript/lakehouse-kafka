@@ -1,6 +1,5 @@
 import { deduplicateCandidates } from './batch.js';
 import { KafkaLakehouseError } from './errors.js';
-import { checkpointFromPersisted } from './iceberg-checkpoint.js';
 import {
   covers, IcebergSinkAdapter, localTransaction, type IcebergSinkOptions,
 } from './iceberg-sink.js';
@@ -102,7 +101,7 @@ export class AtomicIcebergWriter {
       adapter,
       identifier,
       candidates: deduplicateCandidates(records, rowsBySink.get(adapter.name)!),
-      mappedFrom: before.get(adapter.name) ?? checkpointFromPersisted(adapter.name, undefined),
+      mappedFrom: before.get(adapter.name),
     }));
     for (let attempt = 0; ; attempt++) {
       const results: CommitResult[] = [];
@@ -113,7 +112,7 @@ export class AtomicIcebergWriter {
           for (const { adapter, identifier, candidates, mappedFrom } of batches) {
             const draft = table(identifier);
             const result = await adapter.stageBatch(
-              draft, candidates, epoch, source, commitId, mappedFrom,
+              draft, candidates, epoch, source, commitId, 'atomic', mappedFrom,
             );
             if (!covers(result.checkpoint, records)) {
               throw new KafkaLakehouseError(

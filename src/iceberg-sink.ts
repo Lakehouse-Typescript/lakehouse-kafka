@@ -232,6 +232,7 @@ export class IcebergSinkAdapter {
     epoch: bigint,
     resolved: ResolvedKafkaSource,
     commitId: string,
+    mode: 'single' | 'atomic',
     mappedFrom?: SinkCheckpoint,
   ): Promise<CommitResult & { readonly changed: boolean }> {
     const { persisted, checkpoint: previous, reset } = await this.checkpointStateForMetadata(
@@ -290,7 +291,7 @@ export class IcebergSinkAdapter {
     );
     // Reject a client that silently ignores an empty append while the
     // multi-table transaction can still roll back all its drafts.
-    if (mappedFrom && acceptedRows.length === 0) {
+    if (mode === 'atomic' && acceptedRows.length === 0) {
       const metadata = transaction.table.metadata;
       const head = icebergHead(metadata, this.branch);
       const snapshot = metadata.snapshots?.find((entry) => BigInt(entry['snapshot-id']) === head);
@@ -314,6 +315,7 @@ export class IcebergSinkAdapter {
     inputRows: readonly unknown[],
     writerEpoch: number | bigint = 0n,
     source?: ResolvedKafkaSource,
+    mappedFrom?: SinkCheckpoint,
   ): Promise<CommitResult> {
     const resolved = source ?? await this.resolvedSource();
     assertRecordsMatchTopic(records, resolved.topic);
@@ -329,7 +331,9 @@ export class IcebergSinkAdapter {
         await this.catalog.transaction(
           this.identifier,
           async (transaction: IcebergTransactionLike) => {
-            const staged = await this.stageBatch(transaction, candidates, epoch, resolved, commitId);
+            const staged = await this.stageBatch(
+              transaction, candidates, epoch, resolved, commitId, 'single', mappedFrom,
+            );
             if (staged.changed) {
               insertedRows = staged.insertedRows;
               committedCheckpoint = staged.checkpoint;

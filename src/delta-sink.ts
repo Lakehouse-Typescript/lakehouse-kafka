@@ -165,6 +165,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     inputRows: readonly unknown[],
     writerEpoch: number | bigint = 0n,
     source?: ResolvedKafkaSource,
+    mappedFrom?: SinkCheckpoint,
   ): Promise<CommitResult> {
     const resolved = source ?? await this.resolvedSource();
     assertRecordsMatchTopic(records, resolved.topic);
@@ -180,7 +181,9 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       }
       let submittedRows = 0;
       for (const [partition, partitionBatch] of [...byPartition].sort(([left], [right]) => left - right)) {
-        submittedRows += await this.writePartition(resolved, partition, partitionBatch, epoch);
+        submittedRows += await this.writePartition(
+          resolved, partition, partitionBatch, epoch, mappedFrom?.nextOffsets.get(partition) ?? 0n,
+        );
       }
       if (byPartition.size === 0) {
         this.table = await this.table.latest();
@@ -213,6 +216,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     partition: number,
     candidates: readonly DeduplicatedCandidate<Row>[],
     writerEpoch: bigint,
+    mappedFromOffset: bigint,
   ): Promise<number> {
     let lastConflict: unknown;
     for (let attempt = 0; attempt <= this.conflictRetries; attempt += 1) {
@@ -223,6 +227,12 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         throw fenceError;
       }
       const previousOffset = reset ? 0n : state.nextOffsets.get(partition) ?? 0n;
+      if (previousOffset < mappedFromOffset) {
+        throw new KafkaLakehouseError(
+          'OFFSET_REGRESSION',
+          `Checkpoint for ${this.name} partition ${partition} moved back from ${mappedFromOffset} to ${previousOffset}`,
+        );
+      }
       const acceptedCandidates = candidatesAfterCheckpoint(
         candidates,
         new Map([[partition, previousOffset]]),
