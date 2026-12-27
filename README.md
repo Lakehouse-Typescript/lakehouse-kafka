@@ -82,12 +82,13 @@ import {
   runKafkaClientSink,
 } from 'lakehouse-kafka';
 
-const decoder = new TextDecoder();
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function decodeValue(value: unknown) {
   if (value === null) return null;
   if (typeof value === 'string') return value;
-  return decoder.decode(value as Uint8Array);
+  if (value instanceof Uint8Array) return decoder.decode(value);
+  throw new TypeError('Expected a Kafka value as bytes, a string, or null');
 }
 
 const topic = 'orders';
@@ -137,6 +138,11 @@ try {
   kafka.disconnect();
 }
 ```
+
+This mapping keeps tombstones as `null`, empty values as `''` and every
+character of a UTF-8 value, including a leading U+FEFF. The decoder is
+shared across records. With `fatal: true`, malformed text stops the mapping
+before that batch can advance its offsets.
 
 The Kafka Platform runner sizes its default poll to `maxBufferedRecords`
 (5,000 by default), up to 20,000 records. Set
