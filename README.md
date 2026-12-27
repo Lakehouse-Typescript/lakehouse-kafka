@@ -280,6 +280,13 @@ creation and deletion.
 
 [rest-catalog-guide]: https://github.com/Lakehouse-Typescript/iceberg-typescript/blob/main/docs/cli.md#attach-a-rest-catalog
 
+## Narrow caught errors
+
+Import `isKafkaLakehouseError` from `lakehouse-kafka/errors` to narrow a caught value.
+`isKafkaLakehouseError(error, 'OFFSET_RETENTION_GAP')` checks the class and the exact
+`code`. Pass several values to handle a group, or just the error to
+match the whole class. Use `getSinkErrorCode` for errors from another bundle.
+
 ## Development
 
 Build and check the package from a local checkout.
