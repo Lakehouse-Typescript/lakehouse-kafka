@@ -282,9 +282,10 @@ creation and deletion.
 
 ## Narrow caught errors
 
-Import `isKafkaLakehouseError` from `lakehouse-kafka/errors` to narrow a caught value.
-`isKafkaLakehouseError(error, 'OFFSET_RETENTION_GAP')` checks the class and the exact
-`code`. Pass several values to handle a group, or just the error to
+Import `isKafkaLakehouseError` from `lakehouse-kafka` or
+`lakehouse-kafka/errors` to narrow a caught value.
+`isKafkaLakehouseError(error, 'OFFSET_RETENTION_GAP')` checks the class and
+the exact `code`. Pass several values to handle a group, or just the error to
 match the whole class. Use `getSinkErrorCode` for errors from another bundle.
 
 ## Development

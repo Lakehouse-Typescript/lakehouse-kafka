@@ -55,3 +55,4 @@ export type {
   TopicIdentity,
   TopicResetApproval,
 } from './types.js';
+export { isKafkaLakehouseError } from './error-catalog.js';
