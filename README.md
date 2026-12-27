@@ -4,7 +4,7 @@ Stream Kafka topics into Apache Iceberg and Delta Lake tables with durable check
 
 Node.js 22.15+ · [`lakehouse-kafka` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start-iceberg) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start-iceberg) · [Consumer settings](#configure-the-consumer) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](LICENSE)
 
 ## Data flow
 
@@ -12,7 +12,7 @@ Node.js 22.15+ · [`lakehouse-kafka` on npm][lh-pkg] · [Ecosystem][lh-hub]
 flowchart TD
   K[Kafka records] --> S[Write records to each selected table]
   S -->|Every write succeeds| C[Save the Kafka group offset]
-  S -->|A write fails| R[Resume from saved table positions]
+  S -->|A write needs a retry| R[Resume from saved table positions]
   R --> S
 ```
 
@@ -26,18 +26,16 @@ The consumer group offset advances after every selected table saves its rows.
 
 ## Install
 
-Install `lakehouse-kafka` with the consumer and sink adapters you plan to use.
-Kafka Platform, KafkaJS, Iceberg, and Delta are optional peers, so you only
-install the connectors used by your pipeline.
+Choose a consumer and a table format below. Each command installs the peers
+for that pipeline. For both destinations, include both table packages.
 
 | Consumer | Iceberg sink | Delta sink |
 | --- | --- | --- |
 | Kafka Platform | `npm install lakehouse-kafka kafka-platform iceberg-typescript` | `npm install lakehouse-kafka kafka-platform delta-typescript` |
 | KafkaJS | `npm install lakehouse-kafka kafkajs iceberg-typescript` | `npm install lakehouse-kafka kafkajs delta-typescript` |
 
-Use Node.js 22.15 or later for Iceberg and Delta sinks. To write to both
-formats, install both table packages and add both sink adapters to
-`KafkaLakehouseSink`.
+Use Node.js 22.15 or later for Iceberg and Delta sinks. Add one sink adapter
+per destination to `KafkaLakehouseSink`.
 
 The Iceberg adapter works with any compatible Iceberg catalog client. Use
 `iceberg-catalog` and `iceberg-sql` when you want the local REST catalog shown
@@ -237,8 +235,8 @@ position confirmed by both sinks. On replay, use the persisted checkpoints
 to identify the rows each sink still needs.
 
 If Iceberg reports `COMMIT_STATE_UNKNOWN`, the sink checks whether the table
-checkpoint covers the batch. If that read fails, the original commit error
-stays in the sink status. The runner leaves the group offset unchanged and
+checkpoint covers the batch. If verification also reports an error, the
+sink status preserves the original commit error. The runner leaves the group offset unchanged and
 skips both automatic retries and `onPoisonBatch`. Check the table checkpoint
 before restarting.
 

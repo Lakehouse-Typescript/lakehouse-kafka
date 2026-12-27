@@ -19,9 +19,11 @@ const { exports } = JSON.parse(await readFile(
   join(root, 'package.json'),
   'utf8',
 ));
-const entryPoints = Object.values(exports).map(({ types }) =>
-  join(root, types.replace(/^\.\/dist\//u, 'src/').replace(/\.d\.ts$/u, '.ts')),
-);
+const entryPoints = Object.values(exports)
+  .filter((entry) => typeof entry !== 'string')
+  .map(({ types }) => join(root,
+    types.replace(/^\.\/dist\//u, 'src/').replace(/\.d\.ts$/u, '.ts'),
+  ));
 
 const app = await Application.bootstrapWithPlugins({
   name: 'lakehouse-kafka API',

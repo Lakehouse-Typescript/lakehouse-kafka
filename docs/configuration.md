@@ -73,7 +73,7 @@ await runKafkaJsSink(consumer, sink, {
 | `mappingConcurrency` | Maximum simultaneous record mappings across sinks. Set it in `KafkaLakehouseSink` options. The default is 64. |
 | `destinationRetry` | Retry temporary destination failures with exponential backoff. Retries continue until shutdown by default; set `maxRetries` to limit them. |
 | `onProgress`, `onAssignment`, `onRetry`, `onError` | Receive progress, partition assignment, retry, and error updates. Callback errors go to `onError`. |
-| `onPoisonBatch` | Called when mapping or writing fails. For mapping failures, `records` contains each failed topic, partition, and offset once; `batchRecords` contains the full pending batch. Save `records` to a dead-letter store, then return `'skip'` to advance past those records in every sink while writing the good rows. Return `'retry'` to try the batch again. For a sink write failure, `records` contains the full pending batch because the failed rows cannot be identified individually. |
+| `onPoisonBatch` | Called when mapping or writing fails. For mapping failures, `records` contains each failed topic, partition, and offset once; `batchRecords` contains the full pending batch. Save `records` to a dead-letter store, then return `'skip'` to advance past those records in every sink while writing the good rows. Return `'retry'` to try the batch again. For a sink write error, `records` contains the full pending batch because the sink reports its result at batch granularity. |
 
 The runner flushes when it reaches `maxBufferedRecords` or when
 `maxBatchWaitMs` elapses, whichever comes first. The timer starts when the first
@@ -149,17 +149,16 @@ to publish multiple Iceberg tables in a single catalog transaction. It returns
 a sink that works with `runKafkaClientSink`, `runKafkaJsSink`, and `processBatch`.
 
 - Pass one transactional catalog, such as `SQLiteCatalog` or a `RestCatalog`
-  whose server advertises `POST /v1/{prefix}/transactions/commit`. A catalog
-  without multi-table support fails the batch. There is no fallback to separate
-  writes. Use the regular constructor for Delta or mixed catalogs.
+  whose server advertises `POST /v1/{prefix}/transactions/commit`. The batch requires an atomic multi-table commit. A catalog lacking this
+  capability rejects the batch before any individual writes. Use the regular constructor for Delta or mixed catalogs.
 - Declare at least two distinct tables. Give each a unique progress `name`,
   a table `identifier`, and a `mapRecord` function. Each table can use its own
   `branch`, `initialization`, and `acceptTopicReset` settings. A table can
   appear only once, including when targeting different branches.
 - Returning `undefined` filters a row for that table only. Even a table that
   filters every record saves its checkpoint. For mapping errors,
-  `onPoisonBatch` can quarantine a record across all tables. A transaction
-  error always fails the batch and cannot be skipped by this callback.
+  `onPoisonBatch` can quarantine a record across all tables. Transaction errors
+  always stop the batch, independently of the callback’s return value.
 - Set `conflictRetries` on the group. Each retry (four by default) opens a fresh
   transaction and checks every table's checkpoint and writer epoch. A writer
   that already saved some records prevents those records from being appended
@@ -184,7 +183,7 @@ state and checks its durable Kafka checkpoint before writing.
 The KafkaJS runner retries group offset commits with exponential backoff, from
 250 ms up to 5 seconds. If a Kafka Platform run exits on a consumer error,
 start a new run to resume. Both runners use durable table checkpoints as the
-recovery position when Kafka has not accepted a group offset commit.
+recovery position when a Kafka group offset commit is still pending or fails.
 
 Kafka can wait for the previous consumer's session to expire after a crash.
 To tune recovery time with Kafka Platform, pass
@@ -209,11 +208,11 @@ so removing old table versions keeps source progress. The copy in table
 metadata counts only while the update that wrote it is still part of the
 branch: after a rollback, or after another branch replaces it, the sink
 resumes from the checkpoint of the snapshot the branch now points to and
-reprocesses the records that are no longer in the table. A running sink
+reprocesses the records removed by the rollback. A running sink
 stops with `TABLE_REPLACED` if its table is dropped and created again under
 the same name; restart it to begin a new stream into the new table. Leave
 `delta.setTransactionRetentionDuration` unset so Delta Lake keeps the markers
-needed to recover partitions with no new records.
+needed to recover idle partitions.
 
 ## Configure Kafka Platform group assignment
 
