@@ -74,7 +74,9 @@ test('replays a real Kafka batch after a process dies following an Iceberg commi
   const groupId = `iceberg-recovery-${id}`;
   const kafka = new Kafka({ clientId: 'iceberg-recovery-test', brokers });
   const admin = kafka.admin();
-  const producer = kafka.producer();
+  // A new topic can elect its two leaders at different times. If one write
+  // succeeds first, retrying both partitions must preserve the six input rows.
+  const producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 });
   const config = { base: lake.base, token: engineerToken, identifier, brokers, topic, groupId, topicIdentity: id };
   let worker;
   let createdTopic = false;
@@ -98,6 +100,9 @@ test('replays a real Kafka batch after a process dies following an Iceberg commi
         value: JSON.stringify({ value }),
       })),
     });
+
+    const initial = await admin.fetchTopicOffsets(topic);
+    assert.deepEqual(initial.map(({ high }) => high), ['3', '3']);
 
     worker = startWorker({ ...config, crashAfterCommit: true });
     const committed = await worker.waitFor((events) => events.find((event) => event.type === 'iceberg-committed'));
