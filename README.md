@@ -298,5 +298,16 @@ npm run typecheck
 npm test
 ```
 
+### Check a destination retry
+
+The retry fixtures distinguish temporary failures from uncertain commit
+outcomes. For fanout, they track which destination still needs delivery after
+a partial success.
+
+```sh
+npm run build
+node --test test/destination-retry.test.mjs
+```
+
 [lh-pkg]: https://www.npmjs.com/package/lakehouse-kafka
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
