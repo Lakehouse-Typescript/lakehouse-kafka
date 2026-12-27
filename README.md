@@ -50,7 +50,10 @@ its Kafka checkpoint.
 
 ## Quick start: Iceberg
 
-This example reads the `orders` topic and writes to an existing Iceberg table.
+This example reads the `orders` topic and writes to `bronze.orders`. Save
+it as `orders.mts` and run `node --experimental-strip-types orders.mts` after
+configuring the environment below. The mapper reuses one UTF-8 decoder
+and keeps each Kafka offset as a `bigint`.
 
 Set these environment variables:
 
@@ -79,10 +82,12 @@ import {
   runKafkaClientSink,
 } from 'lakehouse-kafka';
 
+const decoder = new TextDecoder();
+
 function decodeValue(value: unknown) {
   if (value === null) return null;
   if (typeof value === 'string') return value;
-  return new TextDecoder().decode(value as Uint8Array);
+  return decoder.decode(value as Uint8Array);
 }
 
 const topic = 'orders';
