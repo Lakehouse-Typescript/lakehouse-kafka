@@ -35,6 +35,8 @@
     "dist/",
     "!dist/**/*.map",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "docs/",
     "LICENSE"
   ],
