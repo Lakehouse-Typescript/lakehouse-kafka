@@ -235,14 +235,26 @@ Topic changes, destination mismatches and offset regressions pause delivery
 for review, including when reported during mapping or recovery.
 
 After an upgrade, run once with the old `groupId` before changing it.
-Iceberg checkpoints are saved with each table update and in table metadata,
-so removing old table versions keeps source progress. The copy in table
-metadata counts only while the update that wrote it is still part of the
-branch: after a rollback, or after another branch replaces it, the sink
-resumes from the checkpoint of the snapshot the branch now points to and
-reprocesses the records removed by the rollback. A running sink
-stops with `TABLE_REPLACED` if its table is dropped and created again under
-the same name; restart it to begin a new stream into the new table. Leave
+After a rollback or branch promotion, Iceberg resumes from the latest Kafka
+checkpoint in the selected branch’s snapshot history. Replay from that
+checkpoint to restore records removed by the branch change.
+
+Retain the latest Kafka snapshot and its descendants through the next sink
+commit. New writers also save the snapshot ID in the branch property when
+the catalog exposes the staged snapshot. After compaction, the property can
+recover an expired checkpoint when its ID matches the missing parent of the
+oldest retained snapshot on that branch. After a promotion, keep the source
+branch’s checkpoint property even if you remove the branch itself.
+
+On `CHECKPOINT_EXPIRED`, restore the branch history containing the Kafka
+checkpoint before resuming. Keep older writers’ checkpoint snapshots until
+the upgraded writer commits. Use `initialization: 'allow-existing'` to start
+a new stream on existing data. With incomplete history, a checkpoint property
+on any branch identifies an existing stream, including after branch removal.
+Give an independent pipeline its own `sourceId`.
+
+A running sink stops with `TABLE_REPLACED` if its table is dropped and created
+again under the same name. Restart it to begin a new stream into the new table. Leave
 `delta.setTransactionRetentionDuration` unset so Delta Lake keeps the markers
 needed to recover idle partitions.
 

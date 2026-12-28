@@ -1,9 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
 import { KafkaLakehouseError } from './errors.js';
 import {
   indexOffsetRanges, parseOffsetRanges, reconcileOffsetRanges,
   type StoredOffsetRange,
 } from './iceberg-offset-ranges.js';
 import { sortedOffsetObject } from './offset-utils.js';
+import { SNAPSHOT_CHECKPOINT_PREFIX } from './source-identity.js';
 import type {
   IcebergMetadataLike,
   IcebergSnapshotLike,
@@ -15,6 +17,8 @@ export interface PersistedCheckpoint {
   readonly nextOffsets: Readonly<Record<string, string>>;
   readonly writerEpoch: string;
   readonly commitId: string;
+  /** Present on table properties written from a visible transaction draft. */
+  readonly snapshotId?: string;
   readonly batchOffsets?: readonly StoredOffsetRange[];
   readonly pendingOffsets?: readonly StoredOffsetRange[];
 }
@@ -72,6 +76,10 @@ function parsePersistedCheckpoint(encoded: string, location: string): PersistedC
     if (!/^\d+$/u.test(candidate.writerEpoch)) {
       throw new Error('Malformed writer epoch');
     }
+    if (candidate.snapshotId !== undefined &&
+      (typeof candidate.snapshotId !== 'string' || !/^(0|[1-9]\d*)$/u.test(candidate.snapshotId))) {
+      throw new Error('Malformed checkpoint snapshot ID');
+    }
     const batchOffsets = parseOffsetRanges(candidate.batchOffsets);
     const pendingOffsets = parseOffsetRanges(candidate.pendingOffsets);
     return {
@@ -79,6 +87,7 @@ function parsePersistedCheckpoint(encoded: string, location: string): PersistedC
       nextOffsets: nextOffsets as Record<string, string>,
       writerEpoch: candidate.writerEpoch,
       commitId: candidate.commitId,
+      ...(candidate.snapshotId !== undefined && { snapshotId: candidate.snapshotId }),
       ...(batchOffsets !== undefined && { batchOffsets }),
       ...(pendingOffsets !== undefined && { pendingOffsets }),
     };
@@ -91,19 +100,60 @@ function parsePersistedCheckpoint(encoded: string, location: string): PersistedC
   }
 }
 
-function checkpointCommitId(
-  snapshot: IcebergSnapshotLike | undefined,
-  key: string,
-): string | undefined {
-  const encoded = snapshot?.summary?.[key];
-  if (encoded === undefined) {
-    return undefined;
-  }
+// An unrelated branch may have an old or malformed marker. Validate its
+// checkpoint only when the marker identifies the missing parent.
+function identifiesParent(encoded: string, parent: string): boolean {
   try {
-    return parsePersistedCheckpoint(encoded, 'snapshot').commitId;
+    const value = JSON.parse(encoded) as { snapshotId?: unknown } | null;
+    return value?.snapshotId === parent;
   } catch {
-    return undefined;
+    return false;
   }
+}
+
+// Dots survive URI encoding. If source or branch contains ".branch.", use
+// the encoded source in the batch ID to disambiguate the property name.
+function matchesSource(key: string, sourceKey: string, checkpoint: () => PersistedCheckpoint): boolean {
+  return key.indexOf('.branch.') === key.lastIndexOf('.branch.') ||
+    checkpoint().commitId.startsWith(`${sourceKey.slice(SNAPSHOT_CHECKPOINT_PREFIX.length)}|`);
+}
+
+export function hasIcebergCheckpointProperty(metadata: IcebergMetadataLike, sourceKey: string): boolean {
+  const prefix = `${sourceKey}.branch.`;
+  return Object.entries(metadata.properties ?? {}).some(([key, encoded]) =>
+    key.startsWith(prefix) && matchesSource(key, sourceKey, () =>
+      parsePersistedCheckpoint(encoded, `Iceberg table property ${key}`)));
+}
+
+// The Kafka batch ID describes offset ranges. Two branches can publish the
+// same batch after different histories, so only an Iceberg snapshot ID binds
+// a property to the exact missing parent of the retained branch.
+function expiredParentCheckpoint(
+  metadata: IcebergMetadataLike,
+  sourceKey: string,
+  propertyKey: string | readonly string[],
+  parent: bigint,
+): PersistedCheckpoint | undefined {
+  let selected: PersistedCheckpoint | undefined;
+  const direct = new Set(typeof propertyKey === 'string' ? [propertyKey] : propertyKey);
+  const prefix = `${sourceKey}.branch.`;
+  const parentId = String(parent);
+  for (const [key, encoded] of Object.entries(metadata.properties ?? {})) {
+    // The ref that wrote the property may have moved or been removed after
+    // promotion. Its snapshot ID still binds the checkpoint to this history.
+    if (!direct.has(key) && (!key.startsWith(prefix) || !identifiesParent(encoded, parentId))) continue;
+    const candidate = parsePersistedCheckpoint(encoded, `Iceberg table property ${key}`);
+    if (candidate.snapshotId !== parentId) continue;
+    if (!matchesSource(key, sourceKey, () => candidate)) continue;
+    if (selected && !isDeepStrictEqual(selected, candidate)) {
+      throw new KafkaLakehouseError(
+        'INVALID_CHECKPOINT',
+        `Iceberg checkpoint properties disagree for snapshot ${parent}. Restore matching table metadata.`,
+      );
+    }
+    selected = candidate;
+  }
+  return selected;
 }
 
 function cherryPickOrigin(
@@ -175,7 +225,6 @@ export function readIcebergCheckpoint(
   branch: string,
   key: string,
   propertyKey: string | readonly string[] = key,
-  expectedTopicIdentity?: string,
   pickOptions: { alternateKey?: string; requireNative?: boolean } = {},
 ): PersistedCheckpoint | undefined {
   const snapshots = new Map<bigint, IcebergSnapshotLike>();
@@ -195,9 +244,6 @@ export function readIcebergCheckpoint(
   let snapshotId = icebergHead(metadata, branch);
   const visited = new Map<bigint, number>();
   const picks: [IcebergSnapshotLike, number][] = [];
-  // A cumulative table property only belongs to a branch that contains the
-  // native checkpoint commit. A cherry-pick copies one snapshot's changes.
-  const ancestorCommits = new Set<string>();
   let expired: KafkaLakehouseError | undefined;
   let snapshotCheckpoint: PersistedCheckpoint | undefined;
   while (snapshotId !== undefined) {
@@ -208,16 +254,23 @@ export function readIcebergCheckpoint(
       );
     }
     const position = visited.size;
-    visited.set(snapshotId, position);
     const snapshot = snapshots.get(snapshotId);
     if (!snapshot) {
-      expired = new KafkaLakehouseError(
-        'CHECKPOINT_EXPIRED',
-        `Iceberg checkpoint ancestry is missing snapshot ${snapshotId}; ` +
-          'retain source checkpoint snapshots or explicitly initialize a new stream',
-      );
+      // A retained child proves membership of its immediate parent. A
+      // missing head provides no retained link to verify a property against.
+      if (position > 0) {
+        snapshotCheckpoint ??= expiredParentCheckpoint(metadata, key, propertyKey, snapshotId);
+      }
+      if (!snapshotCheckpoint) {
+        expired = new KafkaLakehouseError(
+          'CHECKPOINT_EXPIRED',
+          `Iceberg checkpoint ancestry is missing snapshot ${snapshotId}. ` +
+            'Restore the branch history with its Kafka checkpoint before resuming.',
+        );
+      }
       break;
     }
+    visited.set(snapshotId, position);
     const encoded = snapshot.summary?.[key];
     if (encoded !== undefined && snapshotCheckpoint === undefined) {
       snapshotCheckpoint = parsePersistedCheckpoint(
@@ -228,10 +281,6 @@ export function readIcebergCheckpoint(
     if (snapshotCheckpoint === undefined && snapshot.summary?.['source-snapshot-id'] !== undefined) {
       picks.push([snapshot, position]);
     }
-    const commitId = checkpointCommitId(snapshot, key);
-    if (commitId !== undefined) {
-      ancestorCommits.add(commitId);
-    }
     const parent = snapshot['parent-snapshot-id'];
     if (parent === undefined || parent === null) {
       break;
@@ -240,67 +289,21 @@ export function readIcebergCheckpoint(
       parent,
       `Iceberg snapshot ${snapshotId} has an invalid parent snapshot ID`,
     );
-    if (!snapshots.has(snapshotId)) {
-      expired = new KafkaLakehouseError(
-        'CHECKPOINT_EXPIRED',
-        `Iceberg checkpoint ancestry no longer contains parent snapshot ${snapshotId}; ` +
-          'retain source checkpoint snapshots or explicitly initialize a new stream',
-      );
-      break;
-    }
   }
-  // A table-property checkpoint is rewritten by every sink commit, so it
-  // goes stale when the branch moves to other history (a rollback, a
-  // replaced ref, a promoted shadow branch). Trust it only when the commit
-  // that wrote it is still on the branch, or when that commit's snapshot
-  // expired along with the rest of the branch's older history.
-  const otherCommits = new Set<string>();
-  for (const [id, snapshot] of snapshots) {
-    if (!visited.has(id)) {
-      const commitId = checkpointCommitId(snapshot, key);
-      if (commitId !== undefined && !ancestorCommits.has(commitId)) {
-        otherCommits.add(commitId);
-      }
-    }
-  }
-  const onBranch = ({ commitId }: PersistedCheckpoint): boolean =>
-    ancestorCommits.has(commitId) ||
-    (!otherCommits.has(commitId) && snapshotCheckpoint === undefined &&
-      expired !== undefined);
-  const propertyKeys = typeof propertyKey === 'string' ? [propertyKey] : propertyKey;
-  const candidates = propertyKeys.flatMap((candidateKey) => {
-    const encoded = metadata.properties?.[candidateKey];
-    return encoded === undefined
-      ? []
-      : [parsePersistedCheckpoint(encoded, `Iceberg table property ${candidateKey}`)];
-  }).filter(onBranch);
-  const allCandidates = snapshotCheckpoint === undefined
-    ? candidates
-    : [...candidates, snapshotCheckpoint];
-  const matchingIdentity = expectedTopicIdentity === undefined
-    ? []
-    : allCandidates.filter(({ topicIdentity }) => topicIdentity === expectedTopicIdentity);
-  const selected = matchingIdentity.length > 0 ? matchingIdentity : allCandidates;
   // Prefer an existing legacy branch checkpoint to an isolated pick when
   // the source is migrating to a group-independent checkpoint key.
-  if (pickOptions.requireNative && selected.length === 0) {
+  if (pickOptions.requireNative && !snapshotCheckpoint) {
     if (expired) {
       throw expired;
     }
     return undefined;
   }
   const picked = pickedCheckpoints(picks, snapshots, visited, key, pickOptions.alternateKey);
-  if (expired && selected.length === 0 && !picked.some(({ hasSourcePrefix }) => hasSourcePrefix)) {
+  if (expired && !picked.some(({ hasSourcePrefix }) => hasSourcePrefix)) {
     throw expired;
   }
-  const topicIdentity = selected[0]?.topicIdentity ?? picked[0]?.checkpoint.topicIdentity;
+  const topicIdentity = snapshotCheckpoint?.topicIdentity ?? picked[0]?.checkpoint.topicIdentity;
   if (topicIdentity !== undefined) {
-    if (selected.some((checkpoint) => checkpoint.topicIdentity !== topicIdentity)) {
-      throw new KafkaLakehouseError(
-        'INVALID_CHECKPOINT',
-        'Iceberg branch checkpoint properties disagree about topic identity',
-      );
-    }
     if (picked.some(({ checkpoint }) => checkpoint.topicIdentity !== topicIdentity)) {
       throw new KafkaLakehouseError(
         'INVALID_CHECKPOINT',
@@ -310,7 +313,7 @@ export function readIcebergCheckpoint(
     const nextOffsets = new Map<number, bigint>();
     const ranges: StoredOffsetRange[] = [];
     let writerEpoch = 0n;
-    let commitId = selected[0]?.commitId ?? picked[0]!.checkpoint.commitId;
+    let commitId = snapshotCheckpoint?.commitId ?? picked[0]!.checkpoint.commitId;
     const include = (candidate: PersistedCheckpoint, cumulative: boolean) => {
       const candidateEpoch = BigInt(candidate.writerEpoch);
       if (candidateEpoch > writerEpoch) {
@@ -334,8 +337,8 @@ export function readIcebergCheckpoint(
         }
       }
     };
-    for (const candidate of selected) {
-      include(candidate, true);
+    if (snapshotCheckpoint) {
+      include(snapshotCheckpoint, true);
     }
     for (const { checkpoint, hasSourcePrefix } of picked) {
       include(checkpoint, hasSourcePrefix);
@@ -348,9 +351,6 @@ export function readIcebergCheckpoint(
       commitId,
       ...(pendingOffsets.length > 0 && { pendingOffsets }),
     };
-  }
-  if (expired) {
-    throw expired;
   }
   return undefined;
 }

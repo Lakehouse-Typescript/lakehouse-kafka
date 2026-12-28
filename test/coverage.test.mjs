@@ -262,22 +262,31 @@ test('Iceberg checkpoint reader handles malformed ancestry and table properties'
     }, 'main', key), (error) => error.code === 'INVALID_CHECKPOINT');
   }
 
-  // Table properties stand in for checkpoints whose snapshots expired.
+  // A property is usable only at the exact missing parent. Stale alias
+  // properties must never contribute offsets from a different history.
+  const bound = persisted({ snapshotId: '1', nextOffsets: { 0: '3' }, writerEpoch: '2', commitId: 'c2' });
   const tableProperties = {
     'current-snapshot-id': 2,
-    snapshots: [
-      { 'snapshot-id': 2, 'parent-snapshot-id': 1, summary: {} },
-    ],
+    snapshots: [{ 'snapshot-id': 2, 'parent-snapshot-id': 1, summary: {} }],
     properties: {
-      a: valid,
-      b: persisted({ nextOffsets: { 1: '8' }, writerEpoch: '4', commitId: 'c4' }),
+      a: bound,
+      b: persisted({ snapshotId: '8', nextOffsets: { 1: '8' }, writerEpoch: '4', commitId: 'c4' }),
     },
   };
-  const merged = readIcebergCheckpoint(tableProperties, 'main', 'absent', ['a', 'b'], 'incarnation-1');
-  assert.deepEqual(merged.nextOffsets, { 0: '3', 1: '8' });
-  assert.equal(merged.writerEpoch, '4');
-  assert.equal(merged.commitId, 'c4');
-
+  const read = (properties) => readIcebergCheckpoint(
+    { ...tableProperties, properties }, 'main', 'absent', ['a', 'b']);
+  assert.deepEqual(read(tableProperties.properties).nextOffsets, { 0: '3' });
+  assert.equal(read({ a: bound, b: bound }).writerEpoch, '2');
+  assert.throws(() => read({ a: bound, b: persisted({ snapshotId: '1', nextOffsets: { 1: '8' } }) }),
+    { code: 'INVALID_CHECKPOINT' });
+  for (const snapshotId of [1, '-1', '01', '1.0', null]) {
+    assert.throws(() => read({ a: persisted({ snapshotId }) }), { code: 'INVALID_CHECKPOINT' });
+  }
+  for (const property of [valid, tableProperties.properties.b]) {
+    assert.throws(() => read({ a: property }), { code: 'CHECKPOINT_EXPIRED' });
+  }
+  // An unrelated older snapshot can remain while the branch's last Kafka
+  // checkpoint has expired. Its exact ID is still in the retained parent link.
   const rewrittenHead = readIcebergCheckpoint({
     'current-snapshot-id': 3,
     snapshots: [
@@ -285,9 +294,9 @@ test('Iceberg checkpoint reader handles malformed ancestry and table properties'
       { 'snapshot-id': 3, 'parent-snapshot-id': 2, summary: {} },
     ],
     properties: {
-      a: persisted({ nextOffsets: { 0: '12', 1: '4' }, writerEpoch: '5', commitId: 'c5' }),
+      a: persisted({ snapshotId: '2', nextOffsets: { 0: '12', 1: '4' }, writerEpoch: '5', commitId: 'c5' }),
     },
-  }, 'main', key, 'a', 'incarnation-1');
+  }, 'main', key, 'a');
   assert.deepEqual(rewrittenHead.nextOffsets, { 0: '12', 1: '4' });
   assert.equal(rewrittenHead.writerEpoch, '5');
   assert.equal(rewrittenHead.commitId, 'c5');
@@ -301,12 +310,9 @@ test('Iceberg checkpoint reader handles malformed ancestry and table properties'
   }, 'main', key);
   assert.equal(validBranchWithMalformedOffBranchMarker.commitId, 'c2');
 
-  assert.throws(() => readIcebergCheckpoint({ 'current-snapshot-id': 9, properties: {
-    a: valid,
-    b: persisted({ topicIdentity: 'other', nextOffsets: {}, writerEpoch: '0', commitId: 'x' }),
-  } }, 'main', 'absent', ['a', 'b']), (error) => error.code === 'INVALID_CHECKPOINT');
-  assert.equal(readIcebergCheckpoint({ 'current-snapshot-id': 9, properties: { a: valid } }, 'main', 'absent', 'a',
-    'other').topicIdentity, 'incarnation-1');
+  assert.throws(() => readIcebergCheckpoint({
+    'current-snapshot-id': 1, properties: { a: bound },
+  }, 'main', 'absent', 'a'), { code: 'CHECKPOINT_EXPIRED' });
 });
 
 test('Iceberg table-property checkpoints count only while their commit is on the branch', () => {
@@ -352,20 +358,24 @@ test('Iceberg table-property checkpoints count only while their commit is on the
   assert.throws(() => read({
     'current-snapshot-id': 6, snapshots: [...history, pick(99)],
   }), { code: 'INVALID_CHECKPOINT' });
-  // Snapshots expired from the branch: a property with no other home is kept.
+  // A legacy property with a repeated batch ID cannot override the native checkpoint.
+  assert.deepEqual(read({
+    'current-snapshot-id': 1, snapshots: history, properties: { p: at(30, 'c1') },
+  }), { 0: '10' });
+  const pinned = persisted({ snapshotId: '3', nextOffsets: { 0: '30' }, commitId: 'c3' });
   assert.deepEqual(read({
     'current-snapshot-id': 9,
     snapshots: [{ 'snapshot-id': 9, 'parent-snapshot-id': 3, summary: {} }],
-    properties: { p: at(30, 'c3') },
+    properties: { p: pinned },
   }), { 0: '30' });
-  // ...but not when it belongs to snapshots that are still off the branch.
+  // A property from an off-branch snapshot has a different ID.
   assert.throws(() => read({
     'current-snapshot-id': 9,
     snapshots: [
       { 'snapshot-id': 9, 'parent-snapshot-id': 1, summary: {} },
       { 'snapshot-id': 3, 'parent-snapshot-id': 2, summary: { [key]: at(30, 'c3') } },
     ],
-    properties: { p: at(30, 'c3') },
+    properties: { p: pinned },
   }), (error) => error.code === 'CHECKPOINT_EXPIRED');
 });
 

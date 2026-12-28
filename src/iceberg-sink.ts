@@ -7,6 +7,7 @@ import {
 } from './batch.js';
 import {
   checkpointFromPersisted,
+  hasIcebergCheckpointProperty,
   icebergHead,
   readIcebergCheckpoint,
 } from './iceberg-checkpoint.js';
@@ -105,13 +106,15 @@ function persistedFromMetadata(
   let current: PersistedCheckpoint | undefined;
   const branches = branchesAtCurrentHead(metadata, branch);
   const legacyKey = legacyIcebergCheckpointKey(source);
+  const properties = branches.map((name) => icebergTableCheckpointKey(source, name));
+  const legacyProperties = legacyKey === undefined ? [] :
+    branches.map((name) => `${legacyKey}.branch.${encodeURIComponent(name)}`);
   try {
     current = readIcebergCheckpoint(
       metadata,
       branch,
       currentKey,
-      branches.map((name) => icebergTableCheckpointKey(source, name)),
-      source.topicIdentity,
+      properties,
       legacyKey === undefined ? {} : { alternateKey: legacyKey, requireNative: true },
     );
   } catch (error) {
@@ -131,8 +134,7 @@ function persistedFromMetadata(
         metadata,
         branch,
         legacyKey,
-        branches.map((name) => `${legacyKey}.branch.${encodeURIComponent(name)}`),
-        source.topicIdentity,
+        legacyProperties,
         { alternateKey: currentKey },
       );
       if (legacy) {
@@ -145,7 +147,10 @@ function persistedFromMetadata(
       expired ??= error;
     }
   }
-  if (expired && !allowExpired) {
+  // An expired link may hide a promotion from a branch that has since
+  // disappeared. Its marker still identifies an established stream.
+  if (expired && (!allowExpired || hasIcebergCheckpointProperty(metadata, currentKey) ||
+    (legacyKey !== undefined && hasIcebergCheckpointProperty(metadata, legacyKey)))) {
     throw expired;
   }
   return undefined;
@@ -276,6 +281,7 @@ export class IcebergSinkAdapter {
       ...nextCheckpoint,
       batchOffsets: batchOffsetRanges(newCandidates.map(({ record }) => record)),
     });
+    const previousHead = icebergHead(transaction.table.metadata, this.branch);
     await transaction.append(
       acceptedRows,
       {
@@ -288,18 +294,21 @@ export class IcebergSinkAdapter {
         },
       },
     );
-    // Reject a client that silently ignores an empty append while the
-    // multi-table transaction can still roll back all its drafts.
-    if (mode === 'atomic' && acceptedRows.length === 0) {
-      const metadata = transaction.table.metadata;
-      const head = icebergHead(metadata, this.branch);
-      const snapshot = metadata.snapshots?.find((entry) => BigInt(entry['snapshot-id']) === head);
-      if (snapshot?.summary?.[icebergCheckpointKey(resolved)] !== summary) {
-        throw new KafkaLakehouseError('INVALID_CHECKPOINT', `Missing empty checkpoint for ${this.name}`);
-      }
+    // Older clients can expose only the pre-append metadata. Their checkpoint
+    // remains readable from the native snapshot while that snapshot is retained.
+    const metadata = transaction.table.metadata;
+    const head = icebergHead(metadata, this.branch);
+    const staged = head !== undefined && head !== previousHead &&
+      metadata.snapshots?.some((entry) => BigInt(entry['snapshot-id']) === head &&
+        entry.summary?.[icebergCheckpointKey(resolved)] === summary);
+    if (mode === 'atomic' && acceptedRows.length === 0 && !staged) {
+      throw new KafkaLakehouseError('INVALID_CHECKPOINT', `Missing empty checkpoint for ${this.name}`);
     }
     await transaction.updateProperties({
-      [icebergTableCheckpointKey(resolved, this.branch)]: JSON.stringify(nextCheckpoint),
+      [icebergTableCheckpointKey(resolved, this.branch)]: JSON.stringify({
+        ...nextCheckpoint,
+        ...(staged && { snapshotId: String(head) }),
+      }),
     });
     return {
       checkpoint: checkpointFromPersisted(this.name, nextCheckpoint),

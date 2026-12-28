@@ -159,6 +159,8 @@ test('Iceberg sink resumes when retention keeps the last two checkpoints',
     const sink = new IcebergSinkAdapter(catalog, identifier, sourceInput);
 
     await sink.writeBatch([record(0, 0)], [{ id: 0 }]);
+    // This legacy client exposes only the pre-append table inside its transaction.
+    assert.equal(JSON.parse(metadata.properties[icebergTableCheckpointKey(source, 'main')]).snapshotId, undefined);
     metadata.snapshots[0].summary[legacyIcebergCheckpointKey(source)] =
       JSON.stringify({
         topicIdentity: source.topicIdentity,
@@ -239,7 +241,7 @@ test('Iceberg metadata checkpoints survive snapshot expiry and allow explicit in
 
   const committed = await sink.writeBatch([record(0, 50)], [{ id: 50 }], 4n);
   assert.equal(committed.checkpoint.nextOffsets.get(0), 51n);
-  assert.ok(metadata.properties[propertyKey]);
+  assert.equal(JSON.parse(metadata.properties[propertyKey]).snapshotId, '13');
 
   metadata = {
     ...metadata,
@@ -253,6 +255,15 @@ test('Iceberg metadata checkpoints survive snapshot expiry and allow explicit in
   const recovered = await sink.checkpoint();
   assert.equal(recovered.nextOffsets.get(0), 51n);
   assert.equal(recovered.writerEpoch, 4n);
+
+  // Retained descendants preserve the link to 13. Losing that link leaves
+  // an established stream ambiguous even with explicit initialization.
+  metadata['current-snapshot-id'] = 15n;
+  metadata.snapshots.push({ 'snapshot-id': 15n, 'parent-snapshot-id': 14n });
+  assert.equal((await sink.checkpoint()).nextOffsets.get(0), 51n);
+  metadata.snapshots.shift();
+  await assert.rejects(sink.checkpoint(), { code: 'CHECKPOINT_EXPIRED' });
+  await assert.rejects(sink.writeBatch([record(0, 50)], [{ id: 50 }], 4n), { code: 'CHECKPOINT_EXPIRED' });
 });
 
 test('Iceberg resolves an expired fast-forwarded branch from its matching table checkpoint', async () => {
@@ -260,7 +271,8 @@ test('Iceberg resolves an expired fast-forwarded branch from its matching table 
   const source = await resolveSource(sourceInput);
   const mainProperty = icebergTableCheckpointKey(source, 'main');
   const branchProperty = icebergTableCheckpointKey(source, 'ingest');
-  const checkpoint = (nextOffset) => JSON.stringify({
+  const checkpoint = (nextOffset, snapshotId) => JSON.stringify({
+    snapshotId,
     topicIdentity: source.topicIdentity,
     nextOffsets: { 0: String(nextOffset) },
     writerEpoch: '7',
@@ -278,8 +290,8 @@ test('Iceberg resolves an expired fast-forwarded branch from its matching table 
       summary: { operation: 'rewrite' },
     }],
     properties: {
-      [mainProperty]: checkpoint(40),
-      [branchProperty]: checkpoint(44),
+      [mainProperty]: checkpoint(50, '10'),
+      [branchProperty]: checkpoint(44, '11'),
     },
   };
   const sink = new IcebergSinkAdapter({
@@ -289,6 +301,42 @@ test('Iceberg resolves an expired fast-forwarded branch from its matching table 
   }, identifier, sourceInput);
 
   assert.equal((await sink.checkpoint()).nextOffsets.get(0), 44n);
+  metadata.properties[branchProperty] = checkpoint(44);
+  await assert.rejects(sink.checkpoint(), { code: 'CHECKPOINT_EXPIRED' });
+});
+
+test('only an exact source and parent match can restore progress from another branch', async () => {
+  const source = await resolveSource(sourceInput);
+  const other = await resolveSource({ ...sourceInput, sourceId: 'orders.branch.copy' });
+  const property = (snapshotId, commitId = 'orders|topic-incarnation-1|0:8-8') => JSON.stringify({
+    snapshotId, commitId, topicIdentity: source.topicIdentity, nextOffsets: { 0: '9' }, writerEpoch: '4',
+  });
+  const properties = {
+    [icebergTableCheckpointKey(other, 'main')]: property('11', 'orders.branch.copy|topic-incarnation-1|0:8-8'),
+  };
+  const metadata = {
+    'current-snapshot-id': 12n, refs: { live: { 'snapshot-id': 20n } },
+    snapshots: [{ 'snapshot-id': 12n, 'parent-snapshot-id': 11n }, { 'snapshot-id': 20n }],
+    properties,
+  };
+  const sink = new IcebergSinkAdapter({
+    async loadTableMetadata() { return { metadata }; },
+  }, { namespace: ['stream'], name: 'orders' }, sourceInput, { initialization: 'allow-existing' });
+  assert.equal((await sink.checkpoint()).initialized, false);
+  const legacy = `${legacyIcebergCheckpointKey(source)}.branch.old`;
+  properties[legacy] = property('8', 'legacy');
+  await assert.rejects(sink.checkpoint(), { code: 'CHECKPOINT_EXPIRED' });
+  delete properties[legacy];
+  properties[icebergTableCheckpointKey(source, 'release.branch.old')] = property('8');
+  await assert.rejects(sink.checkpoint(), { code: 'CHECKPOINT_EXPIRED' });
+  properties[icebergTableCheckpointKey(source, 'live')] = property('20');
+  properties[icebergTableCheckpointKey(source, 'removed')] = property(undefined);
+  properties[icebergTableCheckpointKey(source, 'unrelated')] = '{malformed';
+  properties[legacy] = property('11', 'legacy');
+  assert.equal((await sink.checkpoint()).nextOffsets.get(0), 9n);
+  delete properties[legacy];
+  properties[icebergTableCheckpointKey(source, 'release.branch.old')] = property('11');
+  assert.equal((await sink.checkpoint()).writerEpoch, 4n);
 });
 
 test('two consumers recover a concurrent Delta commit conflict', async () => {
