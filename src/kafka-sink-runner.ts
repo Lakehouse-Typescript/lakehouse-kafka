@@ -11,7 +11,7 @@ import { SinkFanoutError, type KafkaLakehouseSink, type FanoutResult } from './c
 import { createBatchBuffer } from './kafka-batch-buffer.js';
 import { createKafkaOffsetCommitter } from './kafka-offset-committer.js';
 import { KafkaPartitionProgress } from './kafka-partition-progress.js';
-import { hasUnknownWriteOutcome } from './write-outcome.js';
+import { requiresCheckpointReview } from './write-outcome.js';
 import {
   indexBounds,
   minimumCheckpoint,
@@ -320,7 +320,7 @@ const FATAL_RUNNER_ERROR_CODES = new Set([
 
 function isFatalRunnerError(error: unknown): boolean {
   // Managed clients can retry errors thrown back to their fetch loop.
-  if (hasUnknownWriteOutcome(error)) return true;
+  if (requiresCheckpointReview(error)) return true;
   if (error instanceof SinkFanoutError) {
     return [...error.statuses.values()].some(({ error: sinkError }) =>
       isFatalRunnerError(sinkError));

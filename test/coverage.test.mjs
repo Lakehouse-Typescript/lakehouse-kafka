@@ -937,7 +937,7 @@ test('coordinator validates configuration and checkpoint failures', async () => 
   assert.throws(() => new KafkaLakehouseSink(sourceInput, []), (error) => error.code === 'INVALID_ARGUMENT');
   const adapter = {
     name: 'same',
-    async checkpoint() { return checkpoint('same'); },
+    async checkpoint() { return checkpoint(this.name); },
     async writeBatch(records) {
       return { checkpoint: checkpoint('same', new Map([[0, 1n]])), insertedRows: records.length, commitId: 'c' };
     },
@@ -1002,7 +1002,7 @@ test('coordinator handles mapping decisions and post-write checkpoint outcomes',
   let writes = 0;
   const adapter = {
     name: 'sink',
-    async checkpoint() { return checkpoint('sink'); },
+    async checkpoint() { return checkpoint(this.name); },
     async writeBatch(records, rows) {
       writes += 1;
       if (writes === 1) return { checkpoint: checkpoint('sink'), insertedRows: 0, commitId: 'incomplete' };
@@ -2642,22 +2642,28 @@ test('KafkaJS runner treats sink fanout failures as fatal for managed consumers'
     (error) => error === fatal);
 });
 
-test('managed consumers stop on uncertain writes before KafkaJS can retry eachBatch', async () => {
-  const consumer = new RunnerConsumer();
-  const unknown = new Error('lost response', { cause: { icebergCode: 'COMMIT_STATE_UNKNOWN' } });
-  const failure = new SinkFanoutError(new Map([['sink', {
-    sink: 'sink', confirmed: false, error: unknown,
-  }]]));
-  const sink = runnerSink({ async processBatch() { throw failure; } });
-  consumer.runImpl = async ({ eachBatch }) => {
-    // KafkaJS can retry errors thrown back to its fetch loop.
-    await assert.doesNotReject(eachBatch(eachBatchPayload()));
-  };
-  await assert.rejects(runKafkaJsSink(consumer, sink, {
-    signal: new AbortController().signal, maxBatchWaitMs: 0,
-  }), (error) => error === failure);
-  assert.deepEqual(consumer.commits, []);
-  assert.equal(consumer.stopCalls, 1);
+test('managed consumers stop before KafkaJS can retry a batch that needs checkpoint review', async () => {
+  for (const error of [
+    new Error('lost response', { cause: { icebergCode: 'COMMIT_STATE_UNKNOWN' } }),
+    new AggregateError([new Error('timeout'), new KafkaLakehouseError('TOPIC_RECREATED', 'new topic')]),
+    new Error('refresh failed', { cause: { code: 'OFFSET_REGRESSION' } }),
+    new Error('wrong destination', { cause: { code: 'CHECKPOINT_SINK_MISMATCH' } }),
+  ]) {
+    const consumer = new RunnerConsumer();
+    const failure = new SinkFanoutError(new Map([['sink', {
+      sink: 'sink', confirmed: false, error,
+    }]]));
+    const sink = runnerSink({ async processBatch() { throw failure; } });
+    consumer.runImpl = async ({ eachBatch }) => {
+      // KafkaJS can retry errors thrown back to its fetch loop.
+      await assert.doesNotReject(eachBatch(eachBatchPayload()));
+    };
+    await assert.rejects(runKafkaJsSink(consumer, sink, {
+      signal: new AbortController().signal, maxBatchWaitMs: 0,
+    }), (error) => error === failure);
+    assert.deepEqual(consumer.commits, []);
+    assert.equal(consumer.stopCalls, 1);
+  }
 });
 
 test('KafkaJS cleanup continues when event listeners cannot be removed', async () => {

@@ -211,6 +211,20 @@ broker's session timeout limits and leave room for normal processing delays.
 | `writerEpoch` | Give all consumers in one group the same value. Increase it when a replacement deployment takes over. Kafka assigns partitions; checkpoints let the new owner resume saved work. |
 | `initialization: 'allow-existing'` | Start this new stream at the chosen Kafka position even when the table already has rows. |
 
+When calling `processBatch(records, { checkpoints })` directly, keep the cache
+for one source and its destination tables. The sink reuses offsets that match
+the destination name and current topic identity. It loads missing or mismatched
+entries from the destination before mapping rows. For a recreated topic,
+each destination holding the previous identity must approve the reset through
+`acceptTopicReset`. A `TOPIC_RECREATED` error leaves the group offset in place
+for review.
+
+Custom adapters should set `checkpoint.sink` to their registered name on reads
+and writes. A different name raises `CHECKPOINT_SINK_MISMATCH`. Adapters that
+omit `topicIdentity` can confirm progress through a fresh destination lookup.
+Topic changes, destination mismatches and offset regressions pause delivery
+for review, including when reported during mapping or recovery.
+
 After an upgrade, run once with the old `groupId` before changing it.
 Iceberg checkpoints are saved with each table update and in table metadata,
 so removing old table versions keeps source progress. The copy in table

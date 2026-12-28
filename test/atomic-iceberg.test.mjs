@@ -375,12 +375,14 @@ test('loss of a pending heartbeat prevents the transaction from starting', async
 
 test('a recreated topic needs every table to approve the reset inside the transaction', async () => {
   const catalog = new Catalog();
-  await sink(catalog).processBatch(records);
   const replacement = { ...source, topicIdentity: 'v2' };
   const targets = tables.map((table) => ({ ...table, acceptTopicReset: () => true }));
   const unapproved = KafkaLakehouseSink.atomicIceberg(replacement, catalog, [targets[0], tables[1]]);
-  const freshStart = { checkpoints: new Map() };
+  const freshStart = { checkpoints: await unapproved.checkpoints() };
+  // A concurrent writer can publish the old topic after the initial read.
+  await sink(catalog).processBatch(records);
   await assert.rejects(unapproved.processBatch(records, freshStart), failure('TOPIC_RECREATED'));
+  assert.equal(catalog.attempts, 2);
   for (const table of catalog.published.values()) assert.equal(table.rows.length, 3);
   const approved = KafkaLakehouseSink.atomicIceberg(replacement, catalog, targets);
   const result = await approved.processBatch(records.slice(0, 1), freshStart);
@@ -388,4 +390,33 @@ test('a recreated topic needs every table to approve the reset inside the transa
     assert.equal(status.checkpoint.topicIdentity, 'v2');
     assert.equal(status.checkpoint.nextOffsets.get(0), 1n);
   }
+});
+
+test('cached offsets from an earlier topic cannot confirm the first batch of its replacement', async () => {
+  const catalog = new Catalog();
+  const original = sink(catalog);
+  await original.processBatch(records);
+  const checkpoints = await original.checkpoints();
+  const replacement = { ...source, topicIdentity: 'v2' };
+  const first = [{ ...records[0], value: 42n }];
+  const blocked = KafkaLakehouseSink.atomicIceberg(replacement, catalog, tables);
+  await assert.rejects(blocked.processBatch(first, { checkpoints }), failure('TOPIC_RECREATED'));
+  for (const status of blocked.statuses.values()) assert.equal(status.checkpoint, undefined);
+  assert.equal(catalog.attempts, 1);
+
+  const approvals = [];
+  const targets = tables.map((table) => ({
+    ...table,
+    mapRecord: (record) => ({ id: record.value }),
+    acceptTopicReset(previous, next) { approvals.push([table.name, previous, next]); return true; },
+  }));
+  const writer = KafkaLakehouseSink.atomicIceberg(replacement, catalog, targets);
+  const result = await writer.processBatch(first, { checkpoints });
+  assert.deepEqual(approvals.sort(), [['ledger', 'v1', 'v2'], ['orders', 'v1', 'v2']]);
+  assert.equal(result.safeOffsets.get(0), 1n);
+  assert.equal(checkpoints.get('orders').nextOffsets.get(0), 3n);
+  for (const table of catalog.published.values()) assert.deepEqual(table.rows.map(r => r.id), [0n, 1n, 2n, 42n]);
+  const replay = await writer.processBatch(first, { checkpoints });
+  assert.equal(replay.safeOffsets.get(0), 1n);
+  assert.equal(catalog.attempts, 2);
 });

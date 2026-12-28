@@ -3,6 +3,7 @@ import type { SinkProgress } from './coordinator.js';
 const sinkErrorCodes = {
   INVALID_ARGUMENT: true,
   INVALID_CHECKPOINT: true,
+  CHECKPOINT_SINK_MISMATCH: true,
   OFFSET_REGRESSION: true,
   TOPIC_RECREATED: true,
   WRITER_FENCED: true,

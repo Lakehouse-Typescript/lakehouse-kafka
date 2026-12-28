@@ -426,6 +426,102 @@ test('Iceberg and Delta reject unsafe numeric writer epochs', async () => {
   assert.equal(transactionCalls, 0);
 });
 
+test('a recreated topic must pass the Delta reset policy before replay can skip rows', async () => {
+  const table = new FakeDeltaTable();
+  let identity = 'v1';
+  const source = { ...sourceInput, topicIdentity: () => identity };
+  const mapped = [];
+  const writer = (acceptTopicReset) => new KafkaLakehouseSink(source, [{
+    adapter: new DeltaSinkAdapter(table, source, { acceptTopicReset }),
+    mapRecord(_record, { topicIdentity }) {
+      mapped.push(topicIdentity);
+      return { topicIdentity };
+    },
+  }]);
+  const original = writer();
+  await original.processBatch([record(0, 19)]);
+  const checkpoints = await original.checkpoints();
+  identity = 'v2';
+  await assert.rejects(original.processBatch([record(0, 0)], { checkpoints }), (error) => {
+    assert.ok(error instanceof SinkFanoutError);
+    assert.equal(error.statuses.get('delta').error.code, 'TOPIC_RECREATED');
+    assert.equal(error.statuses.get('delta').checkpoint, undefined);
+    return true;
+  });
+  assert.deepEqual(mapped, ['v1']);
+  const resets = [];
+  const approved = writer((previous, next) => { resets.push([previous, next]); return true; });
+  const result = await approved.processBatch([record(0, 0)], { checkpoints });
+  assert.deepEqual(resets, [['v1', 'v2']]);
+  assert.equal(result.safeOffsets.get(0), 1n);
+  assert.equal(result.statuses.get('delta').checkpoint.topicIdentity, 'v2');
+  assert.deepEqual(table.state.rows, [{ topicIdentity: 'v1' }, { topicIdentity: 'v2' }]);
+  assert.equal(checkpoints.get('delta').nextOffsets.get(0), 20n);
+});
+
+test('only active destinations with missing or mismatched checkpoints are refreshed', async () => {
+  const reads = [];
+  const bindings = ['cached', 'missing', 'mislabeled', 'unidentified'].map((name) => ({
+    adapter: {
+      name,
+      async checkpoint(source) {
+        reads.push(name);
+        return { sink: name, topicIdentity: source.topicIdentity, writerEpoch: 0n,
+          initialized: true, nextOffsets: new Map([[0, 2n]]) };
+      },
+    },
+    mapRecord() { assert.fail('a durable replay needs no mapping'); },
+  }));
+  const sink = new KafkaLakehouseSink(sourceInput, bindings);
+  const checkpoints = new Map(await sink.checkpoints());
+  reads.length = 0;
+  checkpoints.delete('missing');
+  checkpoints.set('mislabeled', checkpoints.get('cached'));
+  checkpoints.set('unidentified', { ...checkpoints.get('unidentified'), topicIdentity: undefined });
+  checkpoints.set('removed', { ...checkpoints.get('cached'), sink: 'removed', writerEpoch: 99n });
+  const result = await sink.processBatch([record(0, 0)], { checkpoints });
+  assert.deepEqual(reads, ['missing', 'mislabeled', 'unidentified']);
+  assert.equal(result.safeOffsets.get(0), 2n);
+  assert.equal(result.statuses.size, bindings.length);
+  assert.equal(result.statuses.get('cached').checkpoint, checkpoints.get('cached'));
+});
+
+test('a missing destination fences the entire batch before mapping', async () => {
+  const current = new MemorySink('current', []);
+  const newer = new MemorySink('newer', []);
+  newer.epoch = 3n;
+  const sink = new KafkaLakehouseSink(sourceInput, [current, newer].map(adapter => ({
+    adapter, mapRecord() { assert.fail('a fenced batch must not map'); },
+  })));
+  const checkpoints = new Map([['current', await current.checkpoint()]]);
+  await assert.rejects(sink.processBatch([record(0, 0)], { checkpoints }), (error) => {
+    assert.ok(error instanceof SinkFanoutError);
+    for (const status of error.statuses.values()) assert.equal(status.error.code, 'WRITER_FENCED');
+    return true;
+  });
+  assert.deepEqual(current.events, []);
+});
+
+test('empty batches use one resolved source for the result and every checkpoint', async () => {
+  let reads = 0;
+  const source = { ...sourceInput, topicIdentity: () => String(++reads) };
+  const sink = new KafkaLakehouseSink(source, [{
+    adapter: {
+      name: 'demo',
+      async checkpoint({ topicIdentity }) {
+        return { sink: 'demo', topicIdentity, initialized: true, nextOffsets: new Map(), writerEpoch: 0n };
+      },
+    },
+    mapRecord() { assert.fail('empty batch'); },
+  }]);
+  const first = await sink.processBatch([]);
+  const second = await sink.processBatch([], { source: first.source });
+  assert.equal(reads, 1);
+  for (const result of [first, second]) {
+    assert.equal(result.statuses.get('demo').checkpoint.topicIdentity, result.source.topicIdentity);
+  }
+});
+
 test('fan-out uses per-sink row mappings and reports lag on failure', async () => {
   const events = [];
   const iceberg = new MemorySink('iceberg', events);

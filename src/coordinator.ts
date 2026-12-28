@@ -4,7 +4,7 @@ export { SinkFanoutError } from './error-definitions.js';
 import { KafkaLakehouseError } from './errors.js';
 import { deduplicateBatch } from './batch.js';
 import { lowestNextOffset, mergeNextOffsets, offsetBigInt } from './offset-utils.js';
-import { resolveSource } from './source-identity.js';
+import { checkTopicIdentity, resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { isPickedOffset } from './iceberg-offset-ranges.js';
 import { writerEpochError } from './sink-utils.js';
@@ -170,6 +170,29 @@ function safeOffsetsFor(
   return safeOffsets;
 }
 
+async function validateCheckpoint(
+  checkpoint: SinkCheckpoint,
+  sink: string,
+  source: ResolvedKafkaSource,
+): Promise<SinkCheckpoint> {
+  if (checkpoint.sink !== sink) {
+    throw new KafkaLakehouseError(
+      'CHECKPOINT_SINK_MISMATCH',
+      `Sink ${sink} returned a checkpoint for ${checkpoint.sink}`,
+    );
+  }
+  // An adapter that approves a reset returns the new topic's starting position.
+  await checkTopicIdentity(checkpoint, source.topicIdentity);
+  return checkpoint;
+}
+
+async function readCheckpoint(
+  adapter: SinkBinding['adapter'],
+  source: ResolvedKafkaSource,
+): Promise<SinkCheckpoint> {
+  return validateCheckpoint(await adapter.checkpoint(source), adapter.name, source);
+}
+
 /** Coordinates lakehouse commits and reports the safe Kafka offset. */
 export class KafkaLakehouseSink {
   private readonly sinkList: readonly SinkBinding[];
@@ -235,7 +258,7 @@ export class KafkaLakehouseSink {
     const source = resolvedSource ?? await this.resolveSource();
     const pairs = await Promise.all(this.sinkList.map(async ({ adapter }) => [
       adapter.name,
-      await adapter.checkpoint(source),
+      await readCheckpoint(adapter, source),
     ] as const));
     return new Map(pairs);
   }
@@ -341,10 +364,13 @@ export class KafkaLakehouseSink {
         return this.sinkList.map(() => ({ status: 'rejected', reason }));
       }
     }
-    return Promise.allSettled(this.sinkList.map(({ adapter }) =>
-      adapter.writeBatch(
+    return Promise.allSettled(this.sinkList.map(async ({ adapter }) => {
+      const result = await adapter.writeBatch(
         records, rowsBySink.get(adapter.name)!, this.writerEpoch, source, before.get(adapter.name),
-      )));
+      );
+      await validateCheckpoint(result.checkpoint, adapter.name, source);
+      return result;
+    }));
   }
 
   private async statusesFromWrites(
@@ -379,17 +405,21 @@ export class KafkaLakehouseSink {
         ));
       } else {
         let checkpoint = before.get(adapter.name);
+        let error = attempt.reason;
         try {
-          checkpoint = await adapter.checkpoint(source);
-        } catch {
+          checkpoint = await readCheckpoint(adapter, source);
+        } catch (cause) {
           // Keep the last known durable checkpoint when this refresh is unavailable.
+          if (requiresCheckpointReview(cause) && !requiresCheckpointReview(attempt.reason)) {
+            error = new AggregateError([attempt.reason, cause], 'Checkpoint verification failed after a write error');
+          }
         }
         statuses.set(adapter.name, createSinkProgress(
           adapter.name,
           target,
           checkpoint,
           false,
-          { error: attempt.reason },
+          { error },
         ));
       }
     }
@@ -412,7 +442,7 @@ export class KafkaLakehouseSink {
       );
     }
     if (unique.length === 0) {
-      const checkpoints = await this.checkpoints();
+      const checkpoints = await this.checkpoints(source);
       const emptyTarget = new Map<number, bigint>();
       const statuses = new Map([...checkpoints].map(([sink, checkpoint]) => [
         sink,
@@ -428,12 +458,25 @@ export class KafkaLakehouseSink {
     }
 
     const target = targetOffsets(unique);
-    const before = new Map(context?.checkpoints ?? []);
+    const before = new Map<string, SinkCheckpoint>();
+    const refresh: SinkBinding[] = [];
+    for (const binding of this.sinkList) {
+      const name = binding.adapter.name;
+      const cached = context?.checkpoints?.get(name);
+      // New tables can have an empty checkpoint before the first topic identity is stored.
+      // Only offsets for this incarnation can suppress mapping or confirm a replay.
+      if (cached?.sink === name && (cached.topicIdentity === source.topicIdentity ||
+        (cached.topicIdentity === undefined && !cached.nextOffsets.size && !cached.pickedOffsets?.size))) {
+        before.set(name, cached);
+      } else {
+        refresh.push(binding);
+      }
+    }
     const beforeFailures = new Map<string, unknown>();
-    if (context?.checkpoints === undefined) {
-      await Promise.all(this.sinkList.map(async ({ adapter }) => {
+    if (refresh.length) {
+      await Promise.all(refresh.map(async ({ adapter }) => {
         try {
-          before.set(adapter.name, await adapter.checkpoint(source));
+          before.set(adapter.name, await readCheckpoint(adapter, source));
         } catch (error) {
           beforeFailures.set(adapter.name, error);
         }
@@ -489,11 +532,21 @@ export class KafkaLakehouseSink {
     const rowsBySink = new Map<string, readonly unknown[]>();
 
     if (mappingFailures.length > 0) {
+      // Grouping by record can hide a later checkpoint failure behind a bad row.
+      const errorsBySink = new Map<string, unknown>();
+      for (const { sink, outcomes } of mappingAttempts) {
+        for (const outcome of outcomes) {
+          if (outcome.ok) continue;
+          if (!errorsBySink.has(sink) || requiresCheckpointReview(outcome.error)) {
+            errorsBySink.set(sink, outcome.error);
+          }
+        }
+      }
       const fallbackError = mappingFailures[0]!.error;
       const statuses = this.failureStatusesFor(target, before, (sink) => ({
-        error: mappingFailures.find((failure) =>
-          failure.sink === sink || failure.sinks?.includes(sink))?.error ?? fallbackError,
+        error: errorsBySink.get(sink) ?? fallbackError,
       }));
+      if ([...errorsBySink.values()].some(requiresCheckpointReview)) this.failBatch(statuses);
       this.latestStatuses = statuses;
       const poisonRecords = mappingFailures.map(({ record }) => record!);
       const decision = await this.decidePoisonBatch(
