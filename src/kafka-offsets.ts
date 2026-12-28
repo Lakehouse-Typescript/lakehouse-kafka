@@ -31,15 +31,30 @@ export function needsInitialPosition(
     [...checkpoints.values()].some(({ nextOffsets }) => !nextOffsets.has(partition));
 }
 
+export function indexBounds(bounds: readonly OffsetBounds[]): ReadonlyMap<number, OffsetBounds> {
+  const indexed = new Map<number, OffsetBounds>();
+  for (const bound of bounds) {
+    const partition = bound.partition;
+    if (indexed.has(partition)) {
+      throw new KafkaLakehouseError(
+        'INVALID_ARGUMENT',
+        `fetchOffsetBounds returned partition ${partition} more than once`,
+      );
+    }
+    indexed.set(partition, bound);
+  }
+  return indexed;
+}
+
 export function startOffset(
   checkpoints: ReadonlyMap<string, SinkCheckpoint>,
   partition: number,
   initialOffset: KafkaSinkInitialOffset,
-  bounds: readonly OffsetBounds[] | undefined,
+  bounds: ReadonlyMap<number, OffsetBounds> | undefined,
   explicitOffset?: KafkaOffset,
   timestampOffsets?: ReadonlyMap<number, bigint>,
 ): bigint {
-  const partitionBounds = bounds?.find(({ partition: value }) => value === partition);
+  const partitionBounds = bounds?.get(partition);
   let fallback = explicitOffset === undefined ? undefined : offsetBigInt(explicitOffset);
   if (fallback === undefined && initialOffset === 'latest') {
     if (!partitionBounds && needsInitialPosition(checkpoints, partition)) {
@@ -79,45 +94,46 @@ export function startOffset(
 
 export function validateBounds(
   checkpoints: ReadonlyMap<string, SinkCheckpoint>,
-  bounds: readonly OffsetBounds[],
+  bounds: ReadonlyMap<number, OffsetBounds>,
   initialOffset: KafkaSinkInitialOffset,
   initialOffsets?: ReadonlyMap<number, KafkaOffset>,
   checkHighWatermark = true,
-  partitions?: ReadonlySet<number>,
+  partitions: Iterable<number> = bounds.keys(),
   checkLowWatermark = true,
   timestampOffsets?: ReadonlyMap<number, bigint>,
 ): void {
-  for (const bound of bounds) {
-    if (partitions && !partitions.has(bound.partition)) {
+  for (const partition of partitions) {
+    const bound = bounds.get(partition);
+    if (!bound) {
       continue;
     }
     const committed = startOffset(
       checkpoints,
-      bound.partition,
+      partition,
       initialOffset,
       bounds,
-      initialOffsets?.get(bound.partition),
+      initialOffsets?.get(partition),
       timestampOffsets,
     );
     if (checkLowWatermark && committed < bound.low) {
       throw new KafkaLakehouseError(
         'OFFSET_RETENTION_GAP',
-        `Partition ${bound.partition} retains offsets from ${bound.low}, ` +
+        `Partition ${partition} retains offsets from ${bound.low}, ` +
           `but the lowest sink checkpoint is ${committed}`,
       );
     }
     if (checkHighWatermark) {
       // The minimum controls replay. A different destination may already
       // contain offsets from a broker history that has since been truncated.
-      const explicit = initialOffsets?.get(bound.partition);
+      const explicit = initialOffsets?.get(partition);
       let highest = committed;
       for (const checkpoint of checkpoints.values()) {
-        const next = checkpoint.nextOffsets.get(bound.partition) ??
+        const next = checkpoint.nextOffsets.get(partition) ??
           (explicit === undefined ? undefined : offsetBigInt(explicit));
         if (next !== undefined && next > highest) {
           highest = next;
         }
-        const pickedEnd = checkpoint.pickedOffsets?.get(bound.partition)?.at(-1)?.nextOffset;
+        const pickedEnd = checkpoint.pickedOffsets?.get(partition)?.at(-1)?.nextOffset;
         if (pickedEnd !== undefined && pickedEnd > highest) {
           highest = pickedEnd;
         }
@@ -125,7 +141,7 @@ export function validateBounds(
       if (highest > bound.high) {
         throw new KafkaLakehouseError(
           'OFFSET_REGRESSION',
-          `Partition ${bound.partition} ends at ${bound.high}, ` +
+          `Partition ${partition} ends at ${bound.high}, ` +
             `but a sink start position is ${highest}`,
         );
       }

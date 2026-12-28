@@ -23,6 +23,10 @@ written, and how a pipeline resumes after a restart.
 Kafka Platform 0.3 provides the built-in timestamp lookup. KafkaJS provides the
 same feature through its admin client.
 
+Custom `fetchOffsetBounds` callbacks should return one entry per partition in
+any order. If a partition appears twice, the runner raises `INVALID_ARGUMENT`
+before using those bounds to seek or write records.
+
 Use days, hours, minutes, or seconds in a duration; fractional seconds are
 supported. The runner calculates the timestamp once, so partitions assigned
 later use the same lookback point. After a topic identity change, it resolves

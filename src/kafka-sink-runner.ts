@@ -13,6 +13,7 @@ import { createKafkaOffsetCommitter } from './kafka-offset-committer.js';
 import { KafkaPartitionProgress } from './kafka-partition-progress.js';
 import { hasUnknownWriteOutcome } from './write-outcome.js';
 import {
+  indexBounds,
   minimumCheckpoint,
   needsInitialPosition,
   replaceCheckpoints,
@@ -502,16 +503,16 @@ export async function runKafkaSink(
     });
     const initialCheckpoints = await sink.checkpoints(source);
     const currentCheckpoints = new Map(initialCheckpoints);
-    let currentBounds: readonly OffsetBounds[] | undefined;
+    let currentBounds: ReadonlyMap<number, OffsetBounds> | undefined;
     const initialTimestampOffsets = new Map<number, bigint>();
     let boundsRefreshedAt = 0;
     let pendingBoundsRequest: {
-      readonly promise: Promise<readonly OffsetBounds[]>;
+      readonly promise: Promise<ReadonlyMap<number, OffsetBounds>>;
       readonly checkpoints: ReadonlyMap<string, SinkCheckpoint>;
     } | undefined;
     const resolveTimestampOffsets = (
       assignedPartitions: readonly number[],
-      bounds: readonly OffsetBounds[] | undefined,
+      bounds: ReadonlyMap<number, OffsetBounds> | undefined,
     ): void => {
       if (!initialOffset.startsWith('by_duration:')) {
         return;
@@ -521,7 +522,7 @@ export async function runKafkaSink(
         if (timestampOffset === undefined || timestampOffset >= 0n) {
           continue;
         }
-        const endOffset = bounds?.find((bound) => bound.partition === partition)?.high;
+        const endOffset = bounds?.get(partition)?.high;
         if (endOffset === undefined) {
           throw new KafkaLakehouseError(
             'INVALID_ARGUMENT',
@@ -534,9 +535,8 @@ export async function runKafkaSink(
     const getBounds = async (
       force: boolean,
       assignedPartitions: readonly number[],
-    ): Promise<readonly OffsetBounds[] | undefined> => {
+    ): Promise<ReadonlyMap<number, OffsetBounds> | undefined> => {
       const lookupSource = source;
-      const partitionScope = new Set(assignedPartitions);
       if (initialOffset.startsWith('by_duration:')) {
         const missingOffsets = assignedPartitions.filter((partition) =>
           !initialTimestampOffsets.has(partition) &&
@@ -572,14 +572,14 @@ export async function runKafkaSink(
           initialOffset,
           options.initialOffsets,
           false,
-          partitionScope,
+          assignedPartitions,
           true,
           initialTimestampOffsets,
         );
         return currentBounds;
       }
       const request = pendingBoundsRequest ??= {
-        promise: options.fetchOffsetBounds(source.topic),
+        promise: Promise.resolve(options.fetchOffsetBounds(source.topic)).then(indexBounds),
         checkpoints: new Map(currentCheckpoints),
       };
       try {
@@ -599,7 +599,7 @@ export async function runKafkaSink(
           initialOffset,
           options.initialOffsets,
           false,
-          partitionScope,
+          assignedPartitions,
           true,
           initialTimestampOffsets,
         );
@@ -609,7 +609,7 @@ export async function runKafkaSink(
           initialOffset,
           options.initialOffsets,
           true,
-          partitionScope,
+          assignedPartitions,
           false,
           initialTimestampOffsets,
         );
@@ -624,7 +624,7 @@ export async function runKafkaSink(
     const assignPartitions = async (
       partitions: Iterable<number>,
       checkpoints: ReadonlyMap<string, SinkCheckpoint>,
-      bounds: readonly OffsetBounds[] | undefined,
+      bounds: ReadonlyMap<number, OffsetBounds> | undefined,
       generation: number,
     ): Promise<void> => {
       for (const partition of partitions) {

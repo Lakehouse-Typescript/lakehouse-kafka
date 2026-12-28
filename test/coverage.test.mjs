@@ -27,6 +27,7 @@ import { deduplicateBatch, deduplicateRecordsWithRows } from '../dist/batch.js';
 import { KafkaLakehouseError, errorCode } from '../dist/errors.js';
 import { KafkaLakehouseSink, SinkFanoutError } from '../dist/coordinator.js';
 import {
+  indexBounds,
   minimumCheckpoint,
   needsInitialPosition,
   replaceCheckpoints,
@@ -494,33 +495,34 @@ test('offset helpers cover checkpoint, bounds, and replacement branches', () => 
   assert.equal(sameSourceIdentity(source, { ...source, sourceId: 'other' }), false);
   assert.equal(sameSourceIdentity(source, { ...source, topicIdentity: 'new' }), false);
   assert.equal(startOffset(checkpoints, 0, 'earliest'), 10n);
-  assert.equal(startOffset(new Map(), 3, 'earliest', [{ partition: 3, low: 20n, high: 30n }]), 20n);
-  assert.equal(startOffset(new Map(), 3, 'latest', [{ partition: 3, low: 20n, high: 30n }]), 30n);
+  const bounds = indexBounds([{ partition: 3, low: 20n, high: 30n }]);
+  assert.equal(startOffset(new Map(), 3, 'earliest', bounds), 20n);
+  assert.equal(startOffset(new Map(), 3, 'latest', bounds), 30n);
   assert.equal(startOffset(new Map(), 3, 'latest', undefined, 8), 8n);
   assert.equal(startOffset(new Map(), 3, 'by_duration:PT15M', undefined, undefined,
     new Map([[3, 8n]])), 8n);
   assert.equal(startOffset(new Map(), 3, 'by_duration:PT15M',
-    [{ partition: 3, low: 0n, high: 30n }], undefined, new Map([[3, -1n]])), 30n);
+    bounds, undefined, new Map([[3, -1n]])), 30n);
   assert.equal(startOffset(checkpoints, 0, 'by_duration:PT15M', undefined, undefined,
     new Map([[0, 5n]])), 10n);
   assert.equal(startOffset(new Map(), 3, 'earliest'), 0n);
-  assert.equal(startOffset(checkpoints, 0, 'latest', [{ partition: 0, low: 0n, high: 14n }]), 10n);
+  assert.equal(startOffset(checkpoints, 0, 'latest', indexBounds([{ partition: 0, low: 0n, high: 14n }])), 10n);
   assert.equal(startOffset(checkpoints, 0, 'latest'), 10n);
   const pickedCheckpoint = checkpoint('picked', new Map(), {
     pickedOffsets: new Map([[0, [{ partition: 0, firstOffset: 8n, nextOffset: 12n }]]]),
   });
-  assert.throws(() => validateBounds(new Map([['picked', pickedCheckpoint]]), [
+  assert.throws(() => validateBounds(new Map([['picked', pickedCheckpoint]]), indexBounds([
     { partition: 0, low: 0n, high: 11n },
-  ], 'earliest'), (error) => error.code === 'OFFSET_REGRESSION');
+  ]), 'earliest'), (error) => error.code === 'OFFSET_REGRESSION');
   assert.throws(() => startOffset(new Map(), 3, 'latest'), (error) => error.code === 'INVALID_ARGUMENT');
   assert.throws(() => startOffset(new Map([
     ['a', checkpoint('a', new Map([[3, 5n]]))], ['b', checkpoint('b')],
   ]), 3, 'latest'), (error) => error.code === 'INVALID_ARGUMENT');
-  assert.throws(() => validateBounds(checkpoints, [{ partition: 0, low: 11n, high: 20n }], 'earliest'),
+  assert.throws(() => validateBounds(checkpoints, indexBounds([{ partition: 0, low: 11n, high: 20n }]), 'earliest'),
     (error) => error.code === 'OFFSET_RETENTION_GAP');
-  assert.throws(() => validateBounds(checkpoints, [{ partition: 0, low: 0n, high: 9n }], 'earliest'),
+  assert.throws(() => validateBounds(checkpoints, indexBounds([{ partition: 0, low: 0n, high: 9n }]), 'earliest'),
     (error) => error.code === 'OFFSET_REGRESSION');
-  validateBounds(checkpoints, [{ partition: 1, low: 0n, high: 0n }], 'earliest', undefined, true, new Set([0]));
+  validateBounds(checkpoints, indexBounds([{ partition: 1, low: 0n, high: 0n }]), 'earliest', undefined, true, [0]);
   const target = new Map([['old', checkpoint('old')]]);
   updateCheckpoints(target, new Map([
     ['a', { checkpoint: checkpoint('a') }], ['b', {}],
@@ -1805,6 +1807,49 @@ test('KafkaJS runner validates startup options and maps Kafka offset bounds', as
   await assert.rejects(kafkaJsOffsetsAtTimestamp({
     async fetchTopicOffsetsByTimestamp() { return [{ partition: 0, offset: '-2' }]; },
   })('orders', 123n), { code: 'INVALID_ARGUMENT' });
+});
+
+test('KafkaJS runner indexes sparse offset bounds once per refresh and reuses them for batches', async () => {
+  const consumer = new RunnerConsumer({ events: { GROUP_JOIN: 'join' } });
+  consumer.stop = undefined;
+  const partitions = Array.from({ length: 64 }, (_, i) => i * 7);
+  let reads = 0;
+  let fetches = 0;
+  const bounds = partitions.map((partition) => ({
+    get partition() {
+      reads += 1;
+      return partition;
+    },
+    low: 0n,
+    high: BigInt(10 + partition),
+  })).reverse();
+  consumer.runImpl = async ({ eachBatch }) => {
+    await consumer.emit('join', { payload: { memberAssignment: { orders: partitions } } });
+    const assignmentReads = reads;
+    assert.ok(assignmentReads <= 2 * partitions.length, `Read ${assignmentReads} partition keys`);
+    await eachBatch(eachBatchPayload({ offset: '10', fetchedOffset: '10' }));
+    assert.equal(reads, assignmentReads);
+  };
+  await runKafkaJsSink(consumer, runnerSink(), {
+    maxBatchWaitMs: 0,
+    initialOffset: 'by_duration:PT15M',
+    fetchOffsetsAtTimestamp: async () => partitions.map((partition) => ({ partition, offset: -1n })),
+    fetchOffsetBounds: () => {
+      fetches += 1;
+      return bounds;
+    },
+  });
+  assert.equal(fetches, 1);
+  assert.deepEqual(consumer.seeks, partitions.map((partition) => ({
+    topic: 'orders', partition, offset: String(10 + partition),
+  })));
+});
+
+test('duplicate broker bounds cannot silently replace the first partition watermark', () => {
+  assert.throws(() => indexBounds([
+    { partition: 1, low: 0n, high: 10n },
+    { partition: 1, low: 0n, high: 20n },
+  ]), { code: 'INVALID_ARGUMENT' });
 });
 
 test('KafkaJS runner seeks new partitions to timestamp lookbacks and falls back to the end', async () => {
