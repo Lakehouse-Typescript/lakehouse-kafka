@@ -95,16 +95,17 @@ export function parseDeltaAppId(
   if (!appId.startsWith(prefix)) {
     return undefined;
   }
-  const remainder = appId.slice(prefix.length);
-  const parts = remainder.split('|');
-  if (parts.length !== 5 || parts[1] !== 'e' || parts[3] !== 'p') {
+  // Match the writer's decimal tokens before conversion. Number('') and
+  // BigInt('') both yield zero, which could acknowledge another partition.
+  const match = /^([^|]+)\|e\|(0|[1-9]\d*)\|p\|(0|[1-9]\d*)$/u.exec(appId.slice(prefix.length));
+  if (!match) {
     return undefined;
   }
   try {
-    const topicIdentity = decodeURIComponent(parts[0]!);
-    const writerEpoch = BigInt(parts[2]!);
-    const partition = Number(parts[4]);
-    if (writerEpoch < 0n || !Number.isSafeInteger(partition) || partition < 0) {
+    const topicIdentity = decodeURIComponent(match[1]!);
+    const writerEpoch = BigInt(match[2]!);
+    const partition = Number(match[3]);
+    if (!Number.isSafeInteger(partition)) {
       return undefined;
     }
     return { topicIdentity, writerEpoch, partition };

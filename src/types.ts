@@ -58,6 +58,8 @@ export interface CommitResult {
 
 export interface SinkAdapter {
   readonly name: string;
+  /** Reload a cached checkpoint before it can confirm a whole partition without a write. */
+  readonly revalidateOnReplay?: boolean;
   checkpoint(source: ResolvedKafkaSource): Promise<SinkCheckpoint>;
   writeBatch(
     records: readonly KafkaRecord[],
@@ -157,6 +159,8 @@ export interface DeltaAppendOptions {
 export interface DeltaTableLike<Row extends Record<string, unknown> = Record<string, unknown>> {
   readonly version: bigint;
   readonly metadata?: {
+    /** Stable Delta table identity across versions, used to detect replacement. */
+    readonly id?: string;
     readonly configuration?: Readonly<Record<string, string>>;
   };
   files?(): readonly unknown[];

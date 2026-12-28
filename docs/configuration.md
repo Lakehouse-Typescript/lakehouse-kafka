@@ -219,6 +219,15 @@ each destination holding the previous identity must approve the reset through
 `acceptTopicReset`. A `TOPIC_RECREATED` error leaves the group offset in place
 for review.
 
+Iceberg and Delta reload the table checkpoint when cached offsets cover an
+entire partition in a batch. Custom adapters can opt in with
+`revalidateOnReplay: true`. A Delta adapter with a table ID also remembers
+the offsets it has seen for each source and topic identity. If a restored
+copy has earlier offsets, the adapter raises `OFFSET_REGRESSION`. Verify the
+restored data, start a fresh adapter and replay from its durable checkpoint.
+If a newer writer takes over during mapping, the older writer stops with
+`WRITER_FENCED` before quarantine or retry. Continue with the newer writer.
+
 Custom adapters should set `checkpoint.sink` to their registered name on reads
 and writes. A different name raises `CHECKPOINT_SINK_MISMATCH`. Adapters that
 omit `topicIdentity` can confirm progress through a fresh destination lookup.
@@ -236,6 +245,32 @@ stops with `TABLE_REPLACED` if its table is dropped and created again under
 the same name; restart it to begin a new stream into the new table. Leave
 `delta.setTransactionRetentionDuration` unset so Delta Lake keeps the markers
 needed to recover idle partitions.
+
+### Pin a Delta destination across restarts
+
+When provisioning the table, save its `metadata.id` in the job configuration.
+Pass that saved value to each new adapter so a restart checks the destination
+before reading its transaction markers.
+
+```ts
+const expectedTableId = process.env.ORDERS_DELTA_TABLE_ID;
+if (!expectedTableId) throw new Error('Set ORDERS_DELTA_TABLE_ID to the saved table ID');
+const adapter = new DeltaSinkAdapter(deltaTable, source, { expectedTableId });
+```
+
+The constructor, each refresh and each append result must carry the exact ID.
+A changed or missing ID raises `TABLE_REPLACED` for review. For an intentional
+replacement, verify the new table and its starting offsets, then update the
+saved ID and create a fresh adapter. By default, each adapter remembers the
+first ID it sees for its own lifetime. Older clients that omit the ID can
+continue using the default.
+
+A backup can retain the same table ID and contain earlier offsets. After
+restoring it, start a fresh runner with the restored table and fresh
+checkpoints. For direct `processBatch` calls, read `await adapter.checkpoint()`
+and replay each partition from its `nextOffsets` entry. Use your configured
+starting position for a partition with no marker. Check that Kafka still
+retains those offsets before replaying.
 
 ## Configure Kafka Platform group assignment
 

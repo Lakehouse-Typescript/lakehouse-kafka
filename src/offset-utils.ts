@@ -1,6 +1,22 @@
 import { KafkaLakehouseError } from './errors.js';
 import type { SinkCheckpoint } from './types.js';
 
+export function assertOffsetProgress(
+  sink: string,
+  previous: ReadonlyMap<number, bigint>,
+  current: ReadonlyMap<number, bigint>,
+): void {
+  for (const [partition, next] of previous) {
+    const actual = current.get(partition) ?? 0n;
+    if (actual < next) {
+      throw new KafkaLakehouseError(
+        'OFFSET_REGRESSION',
+        `Checkpoint for ${sink} partition ${partition} moved back from ${next} to ${actual}`,
+      );
+    }
+  }
+}
+
 export function offsetBigInt(value: string | number | bigint): bigint {
   if (typeof value === 'number' && !Number.isSafeInteger(value)) {
     throw new KafkaLakehouseError(

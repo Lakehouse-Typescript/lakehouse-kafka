@@ -199,6 +199,59 @@ test('mapping quarantine is shared and a missing empty snapshot aborts all draft
   assert.deepEqual(catalog.published.get('ledger').rows, []);
 });
 
+test('a fully cached replay checks every Iceberg table before reporting safe offsets', async () => {
+  const catalog = new Catalog();
+  const writer = sink(catalog);
+  await writer.processBatch(records);
+  const checkpoints = await writer.checkpoints();
+  const ledger = catalog.published.get('ledger');
+  ledger.metadata['table-uuid'] = 'replacement';
+  await assert.rejects(writer.processBatch(records, { checkpoints }), (error) => {
+    assert.ok(error instanceof SinkFanoutError);
+    assert.equal(error.statuses.get('ledger').error.code, 'TABLE_REPLACED');
+    assert.equal(error.statuses.get('orders').state, 'pending');
+    return true;
+  });
+  assert.equal(catalog.attempts, 1);
+});
+
+test('rolling back a covered partition during mapping aborts the other partition too', async () => {
+  const catalog = new Catalog();
+  const initial = sink(catalog);
+  await initial.processBatch(records.slice(0, 1));
+  const backup = structuredClone(catalog.published.get('ledger'));
+  await initial.processBatch(records.slice(1));
+  const checkpoints = await initial.checkpoints();
+
+  const writer = sink(catalog, {}, [tables[0], {
+    ...tables[1],
+    mapRecord(record) {
+      assert.equal(record.partition, 1);
+      catalog.published.set('ledger', backup);
+      return tables[1].mapRecord(record);
+    },
+  }]);
+  // The backup still covers the replayed offset, but lost the two later rows.
+  const mixed = [records[0], { ...records[0], partition: 1 }];
+  await assert.rejects(writer.processBatch(mixed, { checkpoints }), failure('OFFSET_REGRESSION'));
+  assert.equal(catalog.published.get('orders').rows.length, 3);
+  assert.equal(catalog.published.get('ledger').rows.length, 1);
+});
+
+test('a cached writer fence survives a restore with identical offsets', async () => {
+  const catalog = new Catalog();
+  const original = sink(catalog);
+  await original.processBatch(records);
+  const backup = catalog.published;
+  catalog.published = new Catalog().published;
+  const newer = sink(catalog, { writerEpoch: 10n });
+  await newer.processBatch(records);
+  const checkpoints = await newer.checkpoints();
+  catalog.published = backup;
+  await assert.rejects(original.processBatch(records, { checkpoints }), failure('WRITER_FENCED'));
+  assert.equal(catalog.attempts, 2);
+});
+
 test('a rollback between mapping and staging cannot skip unmapped records', async () => {
   const catalog = new Catalog();
   const writer = sink(catalog);

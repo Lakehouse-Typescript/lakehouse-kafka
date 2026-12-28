@@ -426,6 +426,57 @@ test('Iceberg and Delta reject unsafe numeric writer epochs', async () => {
   assert.equal(transactionCalls, 0);
 });
 
+test('a saved Delta table ID binds a restarted sink before it reads any offsets', async () => {
+  const table = new FakeDeltaTable();
+  table.state.metadata = { id: 'orders-v1' };
+  const initial = await table.latest();
+  const expectedTableId = initial.metadata.id;
+  const options = { expectedTableId, initialization: 'allow-existing', acceptTopicReset: () => true };
+  await new DeltaSinkAdapter(initial, sourceInput, options).writeBatch(
+    [record(0, 5), record(1, 9)], [{ id: 1 }, { id: 2 }],
+  );
+  const restarted = new DeltaSinkAdapter(await table.latest(), sourceInput, options);
+  assert.deepEqual((await restarted.checkpoint()).nextOffsets, new Map([[0, 6n], [1, 10n]]));
+  for (const metadata of [{ id: 'orders-v2' }, {}, undefined]) {
+    table.state.metadata = metadata;
+    const replacement = await table.latest();
+    assert.throws(() => new DeltaSinkAdapter(replacement, sourceInput, options), { code: 'TABLE_REPLACED' });
+    await assert.rejects(restarted.checkpoint(), { code: 'TABLE_REPLACED' });
+  }
+  for (const id of ['', '   ', 0, null]) {
+    assert.throws(() => new DeltaSinkAdapter(initial, sourceInput, { expectedTableId: id }),
+      { code: 'INVALID_ARGUMENT' });
+  }
+  const legacy = new DeltaSinkAdapter(await table.latest(), sourceInput);
+  assert.equal((await legacy.checkpoint()).nextOffsets.get(1), 10n);
+});
+
+test('a Delta ID change during mapping stops the runner before committing Kafka offsets', async () => {
+  const topic = new DeterministicTopic(sourceInput.topic, sourceInput.topicIdentity);
+  const consumer = new FakeKafkaJsConsumer(topic, topic.produce(2));
+  const table = new FakeDeltaTable();
+  table.state.metadata = { id: 'orders-v1' };
+  const adapter = new DeltaSinkAdapter(await table.latest(), sourceInput, { expectedTableId: 'orders-v1' });
+  const sink = new KafkaLakehouseSink(sourceInput, [{
+    adapter,
+    mapRecord() {
+      table.state.metadata = { id: 'orders-v2' };
+      return { id: 1 };
+    },
+  }], { onPoisonBatch() { assert.fail('table changes require checkpoint review'); } });
+  await assert.rejects(runFastKafkaJsSink(consumer, sink, {
+    destinationRetry: { maxRetries: 1, shouldRetry: () => true },
+    onRetry() { assert.fail('table changes require checkpoint review'); },
+  }), (error) => {
+    assert.ok(error instanceof SinkFanoutError);
+    assert.equal(error.statuses.get('delta').error.code, 'TABLE_REPLACED');
+    return true;
+  });
+  assert.deepEqual(consumer.commitCalls, []);
+  assert.deepEqual(consumer.groupOffsets, [0n, 0n]);
+  assert.deepEqual(table.state.rows, []);
+});
+
 test('a recreated topic must pass the Delta reset policy before replay can skip rows', async () => {
   const table = new FakeDeltaTable();
   let identity = 'v1';

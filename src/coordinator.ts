@@ -3,7 +3,7 @@ import { SinkFanoutError, unconfirmedProgress } from './error-definitions.js';
 export { SinkFanoutError } from './error-definitions.js';
 import { KafkaLakehouseError } from './errors.js';
 import { deduplicateBatch } from './batch.js';
-import { lowestNextOffset, mergeNextOffsets, offsetBigInt } from './offset-utils.js';
+import { assertOffsetProgress, lowestNextOffset, mergeNextOffsets, offsetBigInt } from './offset-utils.js';
 import { checkTopicIdentity, resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { isPickedOffset } from './iceberg-offset-ranges.js';
@@ -468,15 +468,24 @@ export class KafkaLakehouseSink {
       if (cached?.sink === name && (cached.topicIdentity === source.topicIdentity ||
         (cached.topicIdentity === undefined && !cached.nextOffsets.size && !cached.pickedOffsets?.size))) {
         before.set(name, cached);
-      } else {
-        refresh.push(binding);
+        // A restore can lower the stored epoch. Keep an existing fence on this writer.
+        if (cached.writerEpoch > this.writerEpoch) continue;
+        // Partitions covered entirely by the cache can bypass writeBatch and its table checks.
+        if (!binding.adapter.revalidateOnReplay ||
+          ![...target].some(([partition, next]) => (cached.nextOffsets.get(partition) ?? 0n) >= next)) {
+          continue;
+        }
       }
+      refresh.push(binding);
     }
     const beforeFailures = new Map<string, unknown>();
     if (refresh.length) {
       await Promise.all(refresh.map(async ({ adapter }) => {
         try {
-          before.set(adapter.name, await readCheckpoint(adapter, source));
+          const cached = before.get(adapter.name);
+          const current = await readCheckpoint(adapter, source);
+          if (cached) assertOffsetProgress(adapter.name, cached.nextOffsets, current.nextOffsets);
+          before.set(adapter.name, current);
         } catch (error) {
           beforeFailures.set(adapter.name, error);
         }
@@ -580,7 +589,10 @@ export class KafkaLakehouseSink {
     let attempts = await this.writeBatchToSinks(pending, rowsBySink, source, before);
     let statuses = await this.statusesFromWrites(attempts, target, before, source);
     let unconfirmed = unconfirmedProgress(statuses);
-    if (unconfirmed.some(({ error }) => requiresCheckpointReview(error))) {
+    // An adapter may return a valid but incomplete acknowledgement. Preserve
+    // its configured batch policy while stopping on rejected checkpoint reads.
+    if (attempts.some((attempt, index) => attempt.status === 'rejected' &&
+      requiresCheckpointReview(statuses.get(this.sinkList[index]!.adapter.name)!.error))) {
       this.failBatch(statuses);
     }
     // A transaction failure does not identify a bad record. Never turn a

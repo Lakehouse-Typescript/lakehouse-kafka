@@ -1384,6 +1384,265 @@ test('Delta sink validates table state, retries conflicts, and deduplicates mark
   assert.equal((await new DeltaSinkAdapter(malformedMarker, sourceInput).checkpoint()).initialized, false);
 });
 
+test('a cached Delta replay checks table identity, progress and writer epoch before confirming', async () => {
+  const table = new MemoryDeltaTable({ metadata: { id: 'original' } });
+  const adapter = new DeltaSinkAdapter(table, sourceInput);
+  let mappings = 0;
+  const sink = new KafkaLakehouseSink(sourceInput, [{
+    adapter, mapRecord() { mappings++; return {}; },
+  }]);
+  const records = [record()];
+  await sink.processBatch(records);
+  const checkpoints = await sink.checkpoints();
+  const replay = await sink.processBatch(records, { checkpoints });
+  assert.equal(replay.safeOffsets.get(0), 1n);
+  assert.equal(replay.statuses.get(adapter.name).insertedRows, 0);
+
+  const fails = (code) => (error) => error instanceof SinkFanoutError &&
+    error.statuses.get(adapter.name).error.code === code;
+  table.state.metadata = { id: 'replacement' };
+  await assert.rejects(sink.processBatch(records, { checkpoints }), fails('TABLE_REPLACED'));
+  table.state.metadata = { id: 'original' };
+  await adapter.writeBatch([record(0, '1')], [{}], 1n);
+  await assert.rejects(sink.processBatch(records, { checkpoints }), fails('WRITER_FENCED'));
+  assert.equal(mappings, 1);
+  assert.equal(table.state.rows.length, 2);
+});
+
+test('a successor taking over during mapping fences the old writer before quarantine or retry', async () => {
+  const table = new MemoryDeltaTable({ metadata: { id: 'original' } });
+  const adapter = new DeltaSinkAdapter(table, sourceInput);
+  const successor = new DeltaSinkAdapter(table, sourceInput);
+  let decisions = 0;
+  const sink = new KafkaLakehouseSink(sourceInput, [{
+    adapter,
+    async mapRecord() {
+      await successor.writeBatch([record(1)], [{ id: 1 }], 2n);
+      return { id: 0 };
+    },
+  }], { onPoisonBatch() { decisions++; return 'skip'; } });
+  const retry = resolveDestinationRetry({ shouldRetry: () => true });
+  await assert.rejects(sink.processBatch([record()]), (error) => {
+    assert.ok(error instanceof SinkFanoutError);
+    assert.equal(error.statuses.get(adapter.name).error.code, 'WRITER_FENCED');
+    assert.equal(decisions, 0);
+    assert.equal(retry.shouldRetry(error), false);
+    return true;
+  });
+  assert.deepEqual(table.state.rows, [{ id: 1 }]);
+});
+
+test('a same-ID Delta restore pauses the live stream until a fresh adapter replays it', async () => {
+  const table = new MemoryDeltaTable({ metadata: { id: 'original' } });
+  const adapter = new DeltaSinkAdapter(table, sourceInput);
+  await adapter.writeBatch([record()], [{ id: 0 }]);
+  const backup = structuredClone(table.state);
+  const second = await adapter.writeBatch([record(0, '1')], [{ id: 1 }]);
+  second.checkpoint.nextOffsets.clear();
+  table.state = backup;
+  const regression = { code: 'OFFSET_REGRESSION' };
+  await assert.rejects(adapter.checkpoint(), regression);
+  await assert.rejects(adapter.writeBatch([record(1, '0')], [{}]), regression);
+  assert.deepEqual(table.state.rows, [{ id: 0 }]);
+  const restored = new DeltaSinkAdapter(table, sourceInput);
+  const replay = await restored.writeBatch([record(), record(0, '1')], [{ id: 0 }, { id: 1 }]);
+  assert.equal(replay.insertedRows, 1);
+  assert.deepEqual(table.state.rows, [{ id: 0 }, { id: 1 }]);
+});
+
+test('a missing Delta append marker blocks the next partition and the final acknowledgement', async () => {
+  for (const records of [[record()], [record(), record(1)]]) {
+    const table = new MemoryDeltaTable({ metadata: { id: 'original' } });
+    let writes = 0;
+    table.append = async () => { writes++; return table; };
+    const adapter = new DeltaSinkAdapter(table, sourceInput);
+    await assert.rejects(adapter.writeBatch(records, records.map(() => ({}))), { code: 'OFFSET_REGRESSION' });
+    assert.equal(writes, 1);
+  }
+});
+
+test('refreshing one cached partition also checks the other partition before mapping', async () => {
+  const table = new MemoryDeltaTable();
+  const adapter = new DeltaSinkAdapter(table, sourceInput);
+  await adapter.writeBatch([record(), record(1, '0')], [{}, {}]);
+  const sink = new KafkaLakehouseSink(sourceInput, [{
+    adapter, mapRecord() { assert.fail('refresh must stop before mapping'); },
+  }]);
+  const checkpoints = await sink.checkpoints();
+  checkpoints.get(adapter.name).nextOffsets.set(1, 5n);
+  await assert.rejects(sink.processBatch([record(), record(1, '5')], { checkpoints }), (error) =>
+    error instanceof SinkFanoutError && error.statuses.get(adapter.name).error.code === 'OFFSET_REGRESSION');
+  assert.equal(table.state.rows.length, 2);
+});
+
+test('Delta checks cached progress on every partition even when only another one has new rows', async () => {
+  const table = new MemoryDeltaTable({ metadata: { id: 'original' } });
+  const writer = new DeltaSinkAdapter(table, sourceInput);
+  await writer.writeBatch([record()], [{ id: 0 }]);
+  const backup = structuredClone(table.state);
+  const { checkpoint } = await writer.writeBatch([record(0, '1')], [{ id: 1 }]);
+  table.state = backup;
+  const adapter = new DeltaSinkAdapter(table, sourceInput);
+  const sink = new KafkaLakehouseSink(sourceInput, [{ adapter, mapRecord: () => ({ id: 2 }) }]);
+  const checkpoints = new Map([[adapter.name, checkpoint]]);
+  await assert.rejects(sink.processBatch([record(1)], { checkpoints }), (error) =>
+    error instanceof SinkFanoutError && error.statuses.get(adapter.name).error.code === 'OFFSET_REGRESSION');
+  assert.deepEqual(table.state.rows, [{ id: 0 }]);
+});
+
+test('Delta checks the initial table ID before adopting a refreshed handle', async () => {
+  const original = new MemoryDeltaTable({ metadata: { id: 'original' } });
+  const replacement = new MemoryDeltaTable({ metadata: { id: 'replacement' } });
+  const sink = new DeltaSinkAdapter(original, sourceInput, { initialization: 'allow-existing' });
+  original.latest = async () => replacement;
+  await assert.rejects(sink.checkpoint(), { code: 'TABLE_REPLACED' });
+  await assert.rejects(sink.writeBatch([], []), { code: 'TABLE_REPLACED' });
+  await assert.rejects(sink.writeBatch([record()], [{}]), { code: 'TABLE_REPLACED' });
+  assert.deepEqual(replacement.state.rows, []);
+
+  const refreshed = new MemoryDeltaTable({ metadata: { id: 'original' } });
+  original.latest = async () => refreshed;
+  await sink.writeBatch([record()], [{ id: 1 }]);
+  assert.equal((await sink.checkpoint()).nextOffsets.get(0), 1n);
+  assert.deepEqual(refreshed.state.rows, [{ id: 1 }]);
+  refreshed.state.metadata = undefined;
+  await assert.rejects(sink.writeBatch([record(0, '1')], [{}]), { code: 'TABLE_REPLACED' });
+  assert.deepEqual(refreshed.state.rows, [{ id: 1 }]);
+});
+
+test('Delta remembers an ID first exposed by a refresh or append', async () => {
+  for (const phase of ['refresh', 'append']) {
+    const table = new MemoryDeltaTable();
+    const sink = new DeltaSinkAdapter(table, sourceInput);
+    if (phase === 'refresh') {
+      table.state.metadata = { id: 'first' };
+      await sink.checkpoint();
+    } else {
+      const append = table.append.bind(table);
+      table.append = async (...args) => {
+        table.state.metadata = { id: 'first' };
+        return append(...args);
+      };
+      await sink.writeBatch([record()], [{}]);
+    }
+    table.state.metadata = { id: 'second' };
+    await assert.rejects(sink.checkpoint(), { code: 'TABLE_REPLACED' });
+  }
+});
+
+test('Delta replacement during a conflict retry or append stops fanout before another partition', async () => {
+  for (const phase of ['conflict', 'append']) {
+    const table = new MemoryDeltaTable({ metadata: { id: 'first' } });
+    const replacement = new MemoryDeltaTable({ metadata: { id: 'second' } });
+    let appends = 0;
+    let decisions = 0;
+    table.append = async () => {
+      appends++;
+      if (phase === 'append') return replacement;
+      table.latest = async () => replacement;
+      throw Object.assign(new Error('commit conflict'), { deltaCode: 'COMMIT_CONFLICT' });
+    };
+    const adapter = new DeltaSinkAdapter(table, sourceInput);
+    const sink = new KafkaLakehouseSink(sourceInput, [{ adapter, mapRecord: () => ({}) }], {
+      onPoisonBatch() { decisions++; return 'skip'; },
+    });
+    await assert.rejects(sink.processBatch([record(), record(1)]), (error) => {
+      assert.ok(error instanceof SinkFanoutError);
+      const status = error.statuses.get('delta');
+      assert.equal(status.confirmed, false);
+      assert.equal(status.error.code, 'TABLE_REPLACED');
+      assert.equal(resolveDestinationRetry({ shouldRetry: () => true }).shouldRetry(error), false);
+      return true;
+    });
+    assert.equal(decisions, 0);
+    assert.equal(appends, 1);
+    assert.deepEqual(replacement.state.rows, []);
+    if (phase === 'append') assert.equal((await adapter.checkpoint()).initialized, false);
+  }
+});
+
+test('Delta rejects malformed checkpoints before mapping, writing or reporting safe offsets', async () => {
+  const source = await resolveSource(sourceInput);
+  const identity = source.topicIdentity;
+  const suffix = `${identity}|e|1|p|0`;
+  const invalid = { code: 'INVALID_CHECKPOINT' };
+  for (const prefix of [deltaSourcePrefix(source), legacyDeltaSourcePrefix(source)]) {
+    for (const tail of [
+      ...['', ' ', '+1', '-0', '-1', '00', '1.0', '0e1', '0x1'].flatMap((token) =>
+        [`${identity}|e|${token}|p|0`, `${identity}|e|1|p|${token}`]),
+      '|e|1|p|0', '%ZZ|e|1|p|0', `${identity}|e|1|p`, `${suffix}|extra`,
+      `${identity}|e|1|p|9007199254740992`,
+    ]) {
+      const id = prefix + tail;
+      assert.equal(parseDeltaAppId(prefix, id), undefined, id);
+      const table = new MemoryDeltaTable({ transactions: new Map([[id, 541n]]) });
+      const adapter = new DeltaSinkAdapter(table, sourceInput, { initialization: 'allow-existing' });
+      await assert.rejects(adapter.checkpoint(), invalid, id);
+      await assert.rejects(adapter.writeBatch([record()], [{}]), invalid, id);
+      assert.equal(table.state.version, 0n);
+    }
+    for (const version of [-1n, 5, '541']) {
+      const table = new MemoryDeltaTable({ transactions: new Map([[prefix + suffix, version]]) });
+      await assert.rejects(new DeltaSinkAdapter(table, sourceInput).checkpoint(), invalid);
+    }
+  }
+  const table = new MemoryDeltaTable({ transactions: new Map([
+    [deltaAppId(source, 1n, 1), 7n],
+    [deltaSourcePrefix(source) + suffix.slice(0, -1), 541n],
+  ]) });
+  const adapter = new DeltaSinkAdapter(table, sourceInput);
+  let calls = 0;
+  const sink = new KafkaLakehouseSink(sourceInput, [{
+    adapter, mapRecord() { calls++; return {}; },
+  }], { writerEpoch: 1n, onPoisonBatch() { calls++; return 'skip'; } });
+  await assert.rejects(sink.processBatch([record()]), (error) => {
+    assert.ok(error instanceof SinkFanoutError);
+    const status = error.statuses.get(adapter.name);
+    assert.equal(status.confirmed, false);
+    assert.equal(status.error.code, 'INVALID_CHECKPOINT');
+    assert.equal(resolveDestinationRetry({ shouldRetry: () => true }).shouldRetry(error), false);
+    return true;
+  });
+  assert.equal(calls, 0);
+  assert.equal(table.state.version, 0n);
+  table.state.transactions.delete(deltaSourcePrefix(source) + suffix.slice(0, -1));
+  assert.equal((await sink.processBatch([record()])).safeOffsets.get(0), 1n);
+  assert.equal(calls, 1);
+});
+
+test('corrupt Delta history discovered during a write bypasses quarantine', async () => {
+  const table = new MemoryDeltaTable();
+  const adapter = new DeltaSinkAdapter(table, sourceInput);
+  const source = await resolveSource(sourceInput);
+  let decisions = 0;
+  const sink = new KafkaLakehouseSink(sourceInput, [{
+    adapter,
+    mapRecord() {
+      table.state.transactions.set(deltaIdentityPrefix(source) + 'e|0|p|', 541n);
+      return {};
+    },
+  }], { onPoisonBatch() { decisions++; return 'skip'; } });
+  await assert.rejects(sink.processBatch([record()]), (error) => {
+    assert.equal(error.statuses.get(adapter.name).error.code, 'INVALID_CHECKPOINT');
+    return true;
+  });
+  assert.equal(decisions, 0);
+  assert.equal(table.state.version, 0n);
+});
+
+test('Delta preserves escaped identities and large offsets across current and legacy markers', async () => {
+  const source = await resolveSource({ ...sourceInput, topicIdentity: 'München | % /' });
+  const epoch = 9007199254740993n;
+  const id = deltaAppId(source, epoch, 0);
+  const legacy = legacyDeltaSourcePrefix(source) + id.slice(deltaSourcePrefix(source).length);
+  const table = new MemoryDeltaTable({ transactions: new Map([
+    [id, 2n], [legacy, epoch], ['kafka-lakehouse-ts-v1|other|id|e|0|p|', -1n],
+  ]) });
+  const result = await new DeltaSinkAdapter(table, source).checkpoint();
+  assert.equal(result.writerEpoch, epoch);
+  assert.deepEqual([...result.nextOffsets], [[0, epoch]]);
+});
+
 test('Iceberg sink stops when its table is replaced under the same name', async () => {
   const catalog = new MemoryIcebergCatalog({
     'table-uuid': 'first', 'current-snapshot-id': -1n, snapshots: [], properties: {},

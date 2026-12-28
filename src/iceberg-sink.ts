@@ -10,7 +10,7 @@ import {
   icebergHead,
   readIcebergCheckpoint,
 } from './iceberg-checkpoint.js';
-import { mergeNextOffsets, offsetBigInt, sortedOffsetObject } from './offset-utils.js';
+import { assertOffsetProgress, mergeNextOffsets, offsetBigInt, sortedOffsetObject } from './offset-utils.js';
 import {
   batchOffsetRanges, isPickedOffset, reconcileOffsetRanges,
 } from './iceberg-offset-ranges.js';
@@ -162,6 +162,7 @@ export function covers(
 /** Appends Kafka rows and their offset checkpoint in one Iceberg snapshot. */
 export class IcebergSinkAdapter {
   readonly name: string;
+  readonly revalidateOnReplay = true;
 
   private readonly branch: string;
   private readonly conflictRetries: number;
@@ -244,10 +245,8 @@ export class IcebergSinkAdapter {
       throw fenceError;
     }
     const startOffsets = reset ? new Map<number, bigint>() : previous.nextOffsets;
-    if (mappedFrom && candidates.some(({ record }) =>
-      (startOffsets.get(record.partition) ?? 0n) < (mappedFrom.nextOffsets.get(record.partition) ?? 0n))) {
-      throw new KafkaLakehouseError('OFFSET_REGRESSION', `Checkpoint for ${this.name} moved back during mapping`);
-    }
+    // The coordinator omits fully covered partitions from the write candidates.
+    if (mappedFrom) assertOffsetProgress(this.name, mappedFrom.nextOffsets, startOffsets);
     const accepted = candidatesAfterCheckpoint(candidates, startOffsets);
     const newCandidates = reset ? accepted : accepted.filter(({ record }) =>
       !isPickedOffset(previous, record.partition, offsetBigInt(record.offset)));

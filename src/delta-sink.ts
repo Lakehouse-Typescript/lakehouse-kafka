@@ -3,12 +3,13 @@ import { assertRecordsMatchTopic, candidatesAfterCheckpoint, deduplicateCandidat
 import type { DeduplicatedCandidate } from './batch.js';
 import {
   deltaAppId,
+  deltaIdentityPrefix,
   deltaSourcePrefix,
   legacyDeltaSourcePrefix,
   parseDeltaAppId,
   resolveSource,
 } from './source-identity.js';
-import { mergeNextOffsets, offsetPartition } from './offset-utils.js';
+import { assertOffsetProgress, mergeNextOffsets, offsetPartition } from './offset-utils.js';
 import type {
   CommitResult,
   DeltaTableLike,
@@ -31,6 +32,8 @@ import { SKIPPED_ROW } from './skipped-row.js';
 
 export interface DeltaSinkOptions extends SinkAdapterOptions {
   readonly name?: NonNullable<SinkAdapterOptions['name']>;
+  /** Require this saved Delta metadata.id on startup and every subsequent table handle. */
+  readonly expectedTableId?: string;
 }
 
 interface VersionState {
@@ -56,8 +59,14 @@ function versionState<Row extends Record<string, unknown>>(
     const versions = table.transactionVersions(prefix);
     for (const [appId, nextOffset] of versions) {
       const value = parseDeltaAppId(prefix, appId);
-      if (!value) {
+      if (!value && (!appId.startsWith(prefix) || !appId.includes('|', prefix.length))) {
         continue;
+      }
+      if (!value || typeof nextOffset !== 'bigint' || nextOffset < 0n) {
+        throw new KafkaLakehouseError(
+          'INVALID_CHECKPOINT',
+          `Invalid Delta transaction marker for Kafka source ${source.sourceId}. Verify the saved offsets before resuming.`,
+        );
       }
       parsed.push({ ...value, nextOffset });
     }
@@ -102,8 +111,11 @@ function checkpointFromVersionState(sink: string, state: VersionState): SinkChec
 /** Writes Delta transaction markers per partition for replay-safe recovery. */
 export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<string, unknown>> {
   readonly name: string;
+  readonly revalidateOnReplay = true;
 
   private table: DeltaTableLike<Row>;
+  private tableId: string | undefined;
+  private readonly observedOffsets = new Map<string, ReadonlyMap<number, bigint>>();
   private readonly conflictRetries: number;
   private readonly identityGuard = new TopicIdentityResetGuard();
   private operationQueue: Promise<void> = Promise.resolve();
@@ -113,10 +125,15 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     private readonly source: Parameters<typeof resolveSource>[0],
     private readonly options: DeltaSinkOptions = {},
   ) {
-    this.table = table;
     const settings = resolveSinkAdapterSettings(options, 'delta');
     this.name = settings.name;
     this.conflictRetries = settings.conflictRetries;
+    const { expectedTableId } = options;
+    if (expectedTableId !== undefined && (typeof expectedTableId !== 'string' || !expectedTableId.trim())) {
+      throw new KafkaLakehouseError('INVALID_ARGUMENT', 'expectedTableId must be a non-empty string');
+    }
+    this.tableId = expectedTableId;
+    this.table = this.checkedTable(table);
   }
 
   async resolvedSource(): Promise<ResolvedKafkaSource> {
@@ -126,9 +143,23 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
   async checkpoint(source?: ResolvedKafkaSource): Promise<SinkCheckpoint> {
     const resolved = source ?? await this.resolvedSource();
     return this.withOperationLock(async () => {
-      this.table = await this.table.latest();
+      this.table = this.checkedTable(await this.table.latest());
       return this.checkpointFromCurrentTable(resolved);
     });
+  }
+
+  private checkedTable(table: DeltaTableLike<Row>): DeltaTableLike<Row> {
+    // A recreated table can have the same path and schema but none of the earlier rows.
+    const id = table.metadata?.id;
+    this.tableId ??= id;
+    if (id !== this.tableId) {
+      throw new KafkaLakehouseError(
+        'TABLE_REPLACED',
+        `Delta sink ${this.name} expected table ID ${this.tableId}, received ${id ?? 'no ID'}. ` +
+          'Verify the destination and its replay position before restarting.',
+      );
+    }
+    return table;
   }
 
   private async checkpointFromCurrentTable(
@@ -145,6 +176,10 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
   ): Promise<{ readonly state: VersionState; readonly checkpoint: SinkCheckpoint; readonly reset: boolean }> {
     this.assertTransactionMarkersRetained();
     const state = versionState(this.table, resolved);
+    // Restoring an older copy can preserve the table ID while removing committed records.
+    const stream = deltaIdentityPrefix(resolved);
+    const previous = this.observedOffsets.get(stream);
+    if (previous) assertOffsetProgress(this.name, previous, state.nextOffsets);
     assertSinkCheckpointInitialized(
       state.initialized,
       this.hasTableHistory(),
@@ -157,6 +192,9 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       resolved.topicIdentity,
       this.options.acceptTopicReset,
     );
+    if (this.tableId !== undefined && !reset) {
+      this.observedOffsets.set(stream, new Map(state.nextOffsets));
+    }
     return { state, checkpoint, reset };
   }
 
@@ -182,13 +220,14 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       let submittedRows = 0;
       for (const [partition, partitionBatch] of [...byPartition].sort(([left], [right]) => left - right)) {
         submittedRows += await this.writePartition(
-          resolved, partition, partitionBatch, epoch, mappedFrom?.nextOffsets.get(partition) ?? 0n,
+          resolved, partition, partitionBatch, epoch, mappedFrom?.nextOffsets,
         );
       }
       if (byPartition.size === 0) {
-        this.table = await this.table.latest();
+        this.table = this.checkedTable(await this.table.latest());
       }
       const checkpoint = await this.checkpointFromCurrentTable(resolved);
+      if (mappedFrom) assertOffsetProgress(this.name, mappedFrom.nextOffsets, checkpoint.nextOffsets);
       return {
         checkpoint,
         insertedRows: submittedRows,
@@ -216,23 +255,20 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     partition: number,
     candidates: readonly DeduplicatedCandidate<Row>[],
     writerEpoch: bigint,
-    mappedFromOffset: bigint,
+    mappedFrom: ReadonlyMap<number, bigint> | undefined,
   ): Promise<number> {
     let lastConflict: unknown;
     for (let attempt = 0; attempt <= this.conflictRetries; attempt += 1) {
-      this.table = await this.table.latest();
+      this.table = this.checkedTable(await this.table.latest());
       const { state, reset } = await this.currentCheckpointState(source);
       const fenceError = writerEpochError(writerEpoch, state.writerEpoch);
       if (fenceError) {
         throw fenceError;
       }
-      const previousOffset = reset ? 0n : state.nextOffsets.get(partition) ?? 0n;
-      if (previousOffset < mappedFromOffset) {
-        throw new KafkaLakehouseError(
-          'OFFSET_REGRESSION',
-          `Checkpoint for ${this.name} partition ${partition} moved back from ${mappedFromOffset} to ${previousOffset}`,
-        );
-      }
+      const offsets = reset ? new Map<number, bigint>() : state.nextOffsets;
+      // A cached checkpoint can cover partitions absent from this batch.
+      if (mappedFrom) assertOffsetProgress(this.name, mappedFrom, offsets);
+      const previousOffset = offsets.get(partition) ?? 0n;
       const acceptedCandidates = candidatesAfterCheckpoint(
         candidates,
         new Map([[partition, previousOffset]]),
@@ -253,7 +289,12 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
           transaction: { appId, version: nextOffset },
           retries: 0,
         });
-        this.table = updated;
+        this.table = this.checkedTable(updated);
+        // The next partition refresh or final checkpoint must include this append.
+        if (this.tableId !== undefined) {
+          const expected = new Map(state.nextOffsets).set(partition, nextOffset);
+          this.observedOffsets.set(deltaIdentityPrefix(source), expected);
+        }
         return acceptedRows.length;
       } catch (error) {
         if (isCommitConflict(error) && attempt < this.conflictRetries) {

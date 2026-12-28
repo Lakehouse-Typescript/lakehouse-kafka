@@ -31,6 +31,11 @@ The consumer group offset advances after every selected table saves its rows.
 | Iceberg | In the same table commit as the rows. |
 | Delta Lake | In transaction markers saved in the table. |
 
+The Delta adapter checks the topic identity, writer epoch, partition and
+next offset before it confirms a batch. On `INVALID_CHECKPOINT`, compare
+the source's transaction markers with the last verified Kafka offsets.
+Restore matching history and replay from the earliest unconfirmed record.
+
 ## Install
 
 Choose a consumer and a table format below. Each command installs the peers
@@ -209,6 +214,13 @@ list. Its `mapRecord` function must turn each Kafka record into a Delta row.
 For a complete local Kafka, Iceberg, and Delta walkthrough, see the
 [local workflow](docs/local-workflow.md). It also shows the shared-filesystem
 setting for a local REST catalog.
+
+The adapter remembers the first Delta `metadata.id` it sees. If a refresh or
+append returns a different table ID or loses that ID, the runner stops with
+`TABLE_REPLACED` and keeps the Kafka group offset in place. Verify the table
+and its saved offsets before restarting. For an intentional replacement,
+open the new table, create a fresh adapter and choose the earliest Kafka
+offset needed to rebuild each partition.
 
 ## Configure the consumer
 

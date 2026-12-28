@@ -52,7 +52,8 @@ export function hasUnknownWriteOutcome(error: unknown): boolean {
 // Retrying or skipping the current batch could advance past missing records.
 export function requiresCheckpointReview(error: unknown): boolean {
   return hasUnknownWriteOutcome(error) ||
-    hasWriteOutcome(error, 'OFFSET_REGRESSION', 'TOPIC_RECREATED', 'CHECKPOINT_SINK_MISMATCH');
+    hasWriteOutcome(error, 'OFFSET_REGRESSION', 'TOPIC_RECREATED', 'CHECKPOINT_SINK_MISMATCH',
+      'TABLE_REPLACED', 'WRITER_FENCED', 'INVALID_CHECKPOINT');
 }
 
 export function hasAbortCause(error: unknown): boolean {
