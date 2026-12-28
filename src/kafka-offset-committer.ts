@@ -97,7 +97,11 @@ export function createKafkaOffsetCommitter(
         left.partition - right.partition)
       .map(({ topic, partition, offset }) => ({ topic, partition, offset }));
     const attempt = Promise.resolve()
-      .then(() => consumer.commitOffsets(committing))
+      .then(() => {
+        // A rebalance can revoke these offsets before this microtask runs.
+        if (closed || generation !== assignmentGeneration) return;
+        return consumer.commitOffsets(committing);
+      })
       .then(() => {
         if (closed || generation !== assignmentGeneration) {
           return;

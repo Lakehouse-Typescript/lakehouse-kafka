@@ -495,6 +495,7 @@ export async function runKafkaSink(
   };
   const offsetCommitter = createKafkaOffsetCommitter(consumer, notifyError);
   let assignmentGeneration = 0;
+  let sourceGeneration = 0;
   try {
     await consumer.connect();
     await consumer.subscribe({
@@ -689,20 +690,25 @@ export async function runKafkaSink(
           return false;
         }
         const latest = await sink.resolveSource();
-        sourceIdentityCheckedAt = Date.now();
-        if (sameSourceIdentity(source, latest)) {
-          source = latest;
-          return false;
-        }
-        await batchBuffer!.flush();
         if (generation !== assignmentGeneration) {
           return true;
         }
+        if (sameSourceIdentity(source, latest)) {
+          source = latest;
+          sourceIdentityCheckedAt = Date.now();
+          return false;
+        }
+        // A retry callback can itself be waiting for this refresh to finish.
+        // Fence the old work immediately and let the buffer serialize writes.
+        sourceGeneration += 1;
+        offsetCommitter.revoke();
+        void batchBuffer!.flush();
         const checkpoints = await sink.checkpoints(latest);
         if (generation !== assignmentGeneration) {
           return true;
         }
         source = latest;
+        sourceIdentityCheckedAt = Date.now();
         replaceCheckpoints(currentCheckpoints, checkpoints);
         // The timestamp cutoff is fixed for this run, but offsets belong to
         // one topic identity, including a no-match fallback to the log end.
@@ -844,22 +850,29 @@ export async function runKafkaSink(
       eachBatch: async (payload) => {
         try {
           const { batch, isRunning, isStale } = payload;
+          const generation = assignmentGeneration;
           await assignmentPromise;
+          if (generation !== assignmentGeneration) {
+            return;
+          }
           if (assignmentError !== undefined) {
             throw assignmentError;
           }
+          if (generation !== 0 && partitionProgress.assignmentStart(batch.partition) === undefined) {
+            return;
+          }
+          const topicGeneration = sourceGeneration;
+          const isAssigned = () => generation === assignmentGeneration && topicGeneration === sourceGeneration;
+          const isBatchCurrent = () => isAssigned() && isRunning() && !isStale();
           if (!isRunning() || isStale() || batch.messages.length === 0) {
             return;
           }
           if (await refreshSourceIdentity(false, batch.partition)) {
             return;
           }
-          if (!isRunning() || isStale()) {
+          if (!isBatchCurrent()) {
             return;
           }
-          const batchSource = source;
-          const isBatchCurrent = () => isRunning() && !isStale() &&
-            sameSourceIdentity(source, batchSource);
           if (batch.topic !== source.topic) {
             throw new KafkaLakehouseError(
               'INVALID_ARGUMENT',
@@ -919,7 +932,7 @@ export async function runKafkaSink(
           if (!isBatchCurrent()) {
             return;
           }
-          await batchBuffer!.enqueue({ payload, records: recordsFromBatch(batch) });
+          await batchBuffer!.enqueue({ payload, records: recordsFromBatch(batch), isAssigned });
           if (isBatchCurrent()) {
             const durableNext = minimumCheckpoint(currentCheckpoints, batch.partition, safeStart);
             partitionProgress.advanceFilteredNext(batch.partition, durableNext);

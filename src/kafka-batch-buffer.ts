@@ -13,6 +13,7 @@ import type { KafkaRecord, ResolvedKafkaSource, SinkCheckpoint } from './types.j
 export interface BufferedBatch {
   readonly payload: KafkaSinkBatchContext;
   readonly records: readonly KafkaRecord[];
+  readonly isAssigned?: () => boolean;
 }
 
 interface PendingBatch extends BufferedBatch {
@@ -20,6 +21,14 @@ interface PendingBatch extends BufferedBatch {
   readonly reject: (error: unknown) => void;
   heartbeatFailed: boolean;
   heartbeatFailure: unknown;
+}
+
+function isAssigned(entry: BufferedBatch): boolean {
+  return entry.isAssigned?.() ?? true;
+}
+
+function isCurrent(entry: BufferedBatch): boolean {
+  return isAssigned(entry) && entry.payload.isRunning() && !entry.payload.isStale();
 }
 
 interface BatchBufferOptions {
@@ -64,7 +73,7 @@ export function createBatchBuffer({
   const heartbeatEntries = async (entries: readonly PendingBatch[]) => {
     await Promise.all(entries.map(async (entry) => {
       const { payload } = entry;
-      if (entry.heartbeatFailed || !payload.isRunning() || payload.isStale()) {
+      if (entry.heartbeatFailed || !isCurrent(entry)) {
         return;
       }
       try {
@@ -115,117 +124,110 @@ export function createBatchBuffer({
     }, maxWaitMs);
   };
 
-  const flushEntries = async (entries: readonly PendingBatch[]) => {
-    const ready = entries.filter(({ payload }) => payload.isRunning() && !payload.isStale());
-    if (ready.length === 0) {
-      for (const entry of entries) entry.resolve();
-      return;
-    }
-    const failedHeartbeat = ready.find(({ heartbeatFailed }) => heartbeatFailed);
-    if (failedHeartbeat) {
-      for (const entry of ready) entry.reject(failedHeartbeat.heartbeatFailure);
-      for (const entry of entries) {
-        if (!ready.includes(entry)) entry.resolve();
+  const writeEntries = async (entries: readonly PendingBatch[]) => {
+    let ready = entries;
+    const retainCurrent = () => {
+      if (closedError !== undefined) {throw closedError;}
+      ready = ready.filter(isCurrent);
+      const failed = ready.find(({ heartbeatFailed }) => heartbeatFailed);
+      if (failed) {throw failed.heartbeatFailure;}
+      return ready.length > 0;
+    };
+    const batchSource = source();
+    let result: FanoutResult;
+    let heartbeatInFlight: Promise<void> | undefined;
+    const heartbeatTimer = setInterval(() => {
+      if (heartbeatInFlight !== undefined) {
+        return;
       }
-      return;
+      heartbeatInFlight = heartbeatEntries(ready)
+        .finally(() => {
+          heartbeatInFlight = undefined;
+        });
+    }, 1_000);
+    let retries = 0;
+    let backoffMs = destinationRetry.initialBackoffMs;
+    try {
+      while (true) {
+        if (!retainCurrent()) return;
+        const records = ready.flatMap((entry) => entry.records);
+        try {
+          result = await sink.processBatch(records, { source: batchSource, checkpoints });
+          break;
+        } catch (error) {
+          if (error instanceof SinkFanoutError && ready.some(isAssigned)) {
+            updateCheckpoints(checkpoints, error.statuses);
+          }
+          if (!destinationRetry.shouldRetry(error)) throw error;
+          if (!retainCurrent()) return;
+          if (destinationRetry.maxRetries !== undefined && retries >= destinationRetry.maxRetries) {
+            throw error;
+          }
+          retries += 1;
+          await onRetry?.({ error, retry: retries, delayMs: backoffMs });
+          const retryAt = Date.now() + backoffMs;
+          while (Date.now() < retryAt) {
+            if (!retainCurrent()) return;
+            await delay(Math.min(1_000, retryAt - Date.now()));
+          }
+          backoffMs = Math.min(backoffMs * 2, destinationRetry.maxBackoffMs);
+        }
+      }
+    } finally {
+      clearInterval(heartbeatTimer);
+      if (heartbeatInFlight !== undefined) {
+        await heartbeatInFlight;
+      }
+    }
+    // A late write belongs to the generation that started it. A new assignment
+    // has already loaded its own checkpoints, even if it owns the same partitions.
+    if (!ready.some(isAssigned)) return;
+    updateCheckpoints(checkpoints, result.statuses);
+    if (!retainCurrent()) return;
+    await onProgress?.(result);
+
+    if (!retainCurrent()) return;
+    await heartbeatEntries(ready);
+    if (!retainCurrent()) return;
+
+    for (const { payload } of ready) {
+      const { batch } = payload;
+      const finalMessage = batch.messages.at(-1)!;
+      const safeOffset = result.safeOffsets.get(batch.partition);
+      const minimumBatchNext = offsetBigInt(finalMessage.offset) + 1n;
+      if (safeOffset === undefined || safeOffset < minimumBatchNext) {
+        throw new KafkaLakehouseError(
+          'INVALID_CHECKPOINT',
+          'Lakehouse sinks did not confirm the full Kafka batch; group offset was not committed',
+        );
+      }
+    }
+
+    const commits = new Map<number, string>();
+    for (const { payload } of ready) {
+      const { partition, messages } = payload.batch;
+      payload.resolveThrough(messages.at(-1)!.offset);
+      commits.set(partition, result.safeOffsets.get(partition)!.toString());
+    }
+    await commitOffsets([...commits].map(([partition, offset]) => ({
+      topic: batchSource.topic,
+      partition,
+      offset,
+    })));
+  };
+
+  const flushEntries = async (entries: readonly PendingBatch[]) => {
+    const ready: PendingBatch[] = [];
+    for (const entry of entries) {
+      if (isCurrent(entry)) ready.push(entry);
+      else entry.resolve();
     }
     try {
-      const records = ready.flatMap(({ records: values }) => values);
-      const batchSource = source();
-      let result: FanoutResult;
-      let heartbeatInFlight: Promise<void> | undefined;
-      const heartbeatTimer = setInterval(() => {
-        if (heartbeatInFlight !== undefined) {
-          return;
-        }
-        heartbeatInFlight = heartbeatEntries(ready)
-          .finally(() => {
-            heartbeatInFlight = undefined;
-          });
-      }, 1_000);
-      let retries = 0;
-      let backoffMs = destinationRetry.initialBackoffMs;
-      try {
-        while (true) {
-          if (closedError !== undefined) {throw closedError;}
-          try {
-            result = await sink.processBatch(records, { source: batchSource, checkpoints });
-            break;
-          } catch (error) {
-            if (error instanceof SinkFanoutError) {
-              updateCheckpoints(checkpoints, error.statuses);
-            }
-            const currentEntries = ready.filter(({ payload }) =>
-              payload.isRunning() && !payload.isStale());
-            const failedHeartbeat = currentEntries.find(({ heartbeatFailed }) => heartbeatFailed);
-            if (closedError !== undefined || currentEntries.length === 0 || failedHeartbeat ||
-              !destinationRetry.shouldRetry(error) ||
-              destinationRetry.maxRetries !== undefined && retries >= destinationRetry.maxRetries) {
-              if (failedHeartbeat) {throw failedHeartbeat.heartbeatFailure;}
-              throw error;
-            }
-            retries += 1;
-            await onRetry?.({ error, retry: retries, delayMs: backoffMs });
-            const retryAt = Date.now() + backoffMs;
-            while (Date.now() < retryAt) {
-              if (closedError !== undefined) {throw closedError;}
-              const stillCurrent = ready.some(({ payload }) =>
-                payload.isRunning() && !payload.isStale());
-              if (!stillCurrent) {throw error;}
-              const heartbeatError = ready.find(({ payload, heartbeatFailed }) =>
-                payload.isRunning() && !payload.isStale() && heartbeatFailed);
-              if (heartbeatError) {throw heartbeatError.heartbeatFailure;}
-              await delay(Math.min(1_000, retryAt - Date.now()));
-            }
-            backoffMs = Math.min(backoffMs * 2, destinationRetry.maxBackoffMs);
-          }
-        }
-      } finally {
-        clearInterval(heartbeatTimer);
-        if (heartbeatInFlight !== undefined) {
-          await heartbeatInFlight;
-        }
-      }
-      const failedHeartbeat = ready.find(({ heartbeatFailed }) => heartbeatFailed);
-      if (failedHeartbeat) {
-        throw failedHeartbeat.heartbeatFailure;
-      }
-      updateCheckpoints(checkpoints, result.statuses);
-      await onProgress?.(result);
-
-      const commits = new Map<number, string>();
-      for (const { payload } of ready) {
-        if (!payload.isRunning() || payload.isStale()) {
-          continue;
-        }
-        const { batch } = payload;
-        const finalMessage = batch.messages.at(-1)!;
-        const safeOffset = result.safeOffsets.get(batch.partition);
-        const minimumBatchNext = offsetBigInt(finalMessage.offset) + 1n;
-        if (safeOffset === undefined || safeOffset < minimumBatchNext) {
-          throw new KafkaLakehouseError(
-            'INVALID_CHECKPOINT',
-            'Lakehouse sinks did not confirm the full Kafka batch; group offset was not committed',
-          );
-        }
-        payload.resolveThrough(finalMessage.offset);
-        const previous = commits.get(batch.partition);
-        if (previous === undefined || safeOffset > BigInt(previous)) {
-          commits.set(batch.partition, safeOffset.toString());
-        }
-      }
-
-      if (commits.size > 0) {
-        await Promise.all(ready.map(({ payload }) => payload.heartbeat()));
-        await commitOffsets([...commits].map(([partition, offset]) => ({
-          topic: batchSource.topic,
-          partition,
-          offset,
-        })));
-      }
-      for (const entry of entries) entry.resolve();
+      if (ready.length === 0) return;
+      await writeEntries(ready);
+      for (const entry of ready) entry.resolve();
     } catch (error) {
-      for (const entry of entries) entry.reject(error);
+      for (const entry of ready) entry.reject(error);
     }
   };
 

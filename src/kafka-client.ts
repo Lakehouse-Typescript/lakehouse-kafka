@@ -301,6 +301,7 @@ class KafkaClientConsumerAdapter implements KafkaSinkConsumerLike {
   }
 
   async onPartitionsAssigned(): Promise<void> {
+    this.currentGeneration += 1;
     await this.emit(kafkaSinkConsumerEvents.partitionsAssigned, {
       memberAssignment: groupAssignment(this.consumer.assignment),
     });
@@ -318,9 +319,7 @@ class KafkaClientConsumerAdapter implements KafkaSinkConsumerLike {
       while (!this.stopRequested && !this.runSignal.aborted) {
         await this.drainSeeks();
         const records = await this.consumer.poll({ signal: this.runSignal });
-        // Assignment callbacks can queue asynchronous seeks while poll is running.
-        await this.drainSeeks();
-        if (records.length === 0) continue;
+        const generation = this.currentGeneration;
         const byPartition = new Map<string, KafkaClientRecord[]>();
         for (const record of records) {
           const key = partitionKey(record.topic, record.partition);
@@ -328,25 +327,31 @@ class KafkaClientConsumerAdapter implements KafkaSinkConsumerLike {
           batch.push(record);
           byPartition.set(key, batch);
         }
-        const batches = [...byPartition.values()];
+        // Claim each partition's fetch position when the poll returns. A later seek
+        // belongs to the next poll, even if it repeats the same offset.
+        const batches = [...byPartition].map(([key, partitionRecords]) => {
+          const fetchedOffset = this.pendingSeekOffsets.get(key) ?? partitionRecords[0]!.offset;
+          this.pendingSeekOffsets.delete(key);
+          return { key, partitionRecords, fetchedOffset };
+        });
+        // Assignment callbacks can queue asynchronous seeks while poll is running.
+        await this.drainSeeks();
         for (let start = 0; start < batches.length; start += concurrency) {
           const group = batches.slice(start, start + concurrency);
-          const settled = await Promise.allSettled(group.map(async (partitionRecords) => {
+          const settled = await Promise.allSettled(group.map(async ({ key, partitionRecords, fetchedOffset }) => {
+            const isStale = () => generation !== this.currentGeneration || this.pendingSeekOffsets.has(key);
+            if (isStale()) return;
             const first = partitionRecords[0]!;
-            const generation = this.currentGeneration;
-            // Poll yields records rather than the starting position, so use a pending seek once across compacted gaps.
-            const key = partitionKey(first.topic, first.partition);
-            const fetchedOffset = this.pendingSeekOffsets.get(key) ?? first.offset;
-            this.pendingSeekOffsets.delete(key);
             const batch = kafkaBatch(partitionRecords, fetchedOffset);
             const payload: KafkaSinkBatchContext = {
               batch,
               isRunning: () => this.runActive,
-              isStale: () => generation !== this.currentGeneration,
+              isStale,
               resolveThrough: () => {},
               heartbeat: async () => {},
             };
             await options.eachBatch(payload);
+            if (isStale()) return;
             await this.emit(kafkaSinkConsumerEvents.batchProcessed, {
               topic: first.topic,
               partition: first.partition,

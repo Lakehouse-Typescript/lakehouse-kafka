@@ -122,6 +122,11 @@ await runKafkaJsSink(consumer, sink, {
 });
 ```
 
+Each retry uses the partitions the consumer still owns and the checkpoints
+already confirmed by each destination. After the final heartbeat, the runner
+checks ownership again before advancing group offsets. A new assignment
+loads fresh checkpoints, even when the same consumer keeps a partition.
+
 Unknown commit and file-write results go to error handling, including when a
 custom `shouldRetry` function is set. Check the durable table checkpoint and
 storage state before restarting. A new run uses the checkpoint to resume.

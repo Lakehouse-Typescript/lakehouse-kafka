@@ -707,6 +707,20 @@ test('offset committer cancels retry timers for newer offsets and ignores old ge
   await generationCommitter.close();
 });
 
+test('revocation cancels a group commit queued for the next microtask', async () => {
+  const calls = [];
+  const committer = createKafkaOffsetCommitter({
+    async commitOffsets(offsets) { calls.push(offsets); },
+  }, async () => {});
+  const old = committer.commit([{ topic: 'orders', partition: 0, offset: '5' }]);
+  committer.revoke();
+  await committer.assign('orders', new Map([[0, 0n]]));
+  await old;
+  await committer.commit([{ topic: 'orders', partition: 0, offset: '2' }]);
+  await committer.close();
+  assert.deepEqual(calls, [[{ topic: 'orders', partition: 0, offset: '2' }]]);
+});
+
 function batchPayload({ offset = '0', running = true, stale = false, heartbeat = async () => {} } = {}) {
   return {
     batch: { topic: 'orders', partition: 0, messages: [{ offset }] },
@@ -1739,6 +1753,119 @@ test('batch buffer retries temporary destination failures with bounded backoff',
   ]);
   buffer.close(new Error('closed'));
 });
+
+for (const change of ['progress', 'heartbeat']) {
+  test(`batch buffer keeps only current partitions after a ${change} callback`, async () => {
+    const resolved = [];
+    const heartbeats = [];
+    const commits = [];
+    let revoked = false;
+    const buffer = createBatchBuffer({
+      sink: {
+        async processBatch() {
+          return { statuses: new Map(), safeOffsets: new Map([[0, 1n], [1, 1n]]) };
+        },
+      },
+      source: () => sourceInput,
+      maxWaitMs: 1000,
+      maxRecords: 2,
+      destinationRetry: noDestinationRetry,
+      onProgress: () => { if (change === 'progress') revoked = true; },
+      checkpoints: new Map(),
+      commitOffsets: async (offsets) => { commits.push(offsets); },
+    });
+    await Promise.all([0, 1].map((partition) => buffer.enqueue({
+      records: [record(partition)],
+      payload: {
+        ...batchPayload(),
+        batch: { topic: 'orders', partition, messages: [{ offset: '0' }] },
+        isStale: () => partition === 0 && revoked,
+        resolveThrough() { resolved.push(partition); },
+        async heartbeat() {
+          heartbeats.push(partition);
+          if (change === 'heartbeat' && partition === 0) {
+            revoked = true;
+            throw new Error('partition revoked');
+          }
+        },
+      },
+    })));
+    assert.deepEqual(heartbeats, change === 'heartbeat' ? [0, 1] : [1]);
+    assert.deepEqual(resolved, [1]);
+    assert.deepEqual(commits, [[{ topic: 'orders', partition: 1, offset: '1' }]]);
+  });
+}
+
+test('a stopped consumer leaves the entire retry for the next owner', async () => {
+  let running = true;
+  let attempts = 0;
+  const buffer = createBatchBuffer({
+    sink: { async processBatch() { attempts++; throw Object.assign(new Error('retry'), { status: 503 }); } },
+    source: () => sourceInput,
+    maxWaitMs: 0,
+    maxRecords: 1,
+    checkpoints: new Map(),
+    destinationRetry: resolveDestinationRetry({ maxRetries: 1, initialBackoffMs: 1 }),
+    onRetry: () => { running = false; },
+    commitOffsets: async () => assert.fail('unexpected offset commit'),
+  });
+  await buffer.enqueue({ payload: { ...batchPayload(), isRunning: () => running }, records: [record()] });
+  assert.equal(attempts, 1);
+});
+
+for (const phase of ['retry', 'write', 'fanout', 'heartbeat']) {
+  test(`KafkaJS drops the old assignment when a rebalance interrupts a ${phase}`, async () => {
+    const consumer = new RunnerConsumer({ events: { GROUP_JOIN: 'join', REBALANCING: 'rebalance' } });
+    consumer.stop = undefined;
+    const join = (partitions) => consumer.emit('join', { payload: { memberAssignment: { orders: partitions } } });
+    const rejoin = async () => {
+      await consumer.emit('rebalance');
+      await join(phase === 'retry' ? [1] : [0]);
+    };
+    const writes = [];
+    const resolved = [];
+    const sink = runnerSink();
+    const process = sink.processBatch;
+    sink.processBatch = async (records, context) => {
+      writes.push(records[0].value);
+      const result = await process(records);
+      if (writes.length === 1) {
+        if (phase === 'retry') throw Object.assign(new Error('retry'), { status: 503 });
+        if (phase === 'write' || phase === 'fanout') await rejoin();
+        if (phase === 'fanout') {
+          throw new SinkFanoutError(new Map([
+            ...result.statuses,
+            ['lagging', { confirmed: false, error: { status: 503 } }],
+          ]));
+        }
+      } else {
+        assert.equal(context.checkpoints.get('sink').nextOffsets.size, 0);
+      }
+      return result;
+    };
+    consumer.runImpl = async ({ eachBatch }) => {
+      await join([0]);
+      let heartbeats = 0;
+      await eachBatch({
+        ...eachBatchPayload({ message: { value: 'old' } }),
+        resolveOffset() { resolved.push('old'); },
+        async heartbeat() { if (++heartbeats === 2 && phase === 'heartbeat') await rejoin(); },
+      });
+      await eachBatch({
+        ...eachBatchPayload({ partition: phase === 'retry' ? 1 : 0, message: { value: 'new' } }),
+        resolveOffset() { resolved.push('new'); },
+      });
+    };
+    await runKafkaJsSink(consumer, sink, {
+      maxBatchWaitMs: 0,
+      destinationRetry: { maxRetries: 1, initialBackoffMs: 1 },
+      onRetry: rejoin,
+    });
+    assert.deepEqual(writes, ['old', 'new']);
+    assert.deepEqual(resolved, ['new']);
+    assert.deepEqual(consumer.commits, [[{ topic: 'orders', partition: phase === 'retry' ? 1 : 0, offset: '1' }]]);
+  });
+}
 
 test('KafkaJS runner validates startup options and maps Kafka offset bounds', async () => {
   const consumer = new RunnerConsumer();
