@@ -148,7 +148,7 @@ Delta commits.
 ## Atomic Iceberg writes
 
 The regular `KafkaLakehouseSink` constructor commits destinations independently.
-Choose [`KafkaLakehouseSink.atomicIceberg`](../README.md#commit-multiple-iceberg-tables-together)
+Choose [`KafkaLakehouseSink.atomicIceberg`](../GUIDE.md#commit-multiple-iceberg-tables-together)
 to publish multiple Iceberg tables in a single catalog transaction. It returns
 a sink that works with `runKafkaClientSink`, `runKafkaJsSink`, and `processBatch`.
 
