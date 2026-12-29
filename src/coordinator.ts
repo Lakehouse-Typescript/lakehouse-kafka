@@ -2,6 +2,7 @@ import { AtomicIcebergWriter, type AtomicIcebergCatalog, type AtomicIcebergTable
 import { SinkFanoutError, unconfirmedProgress } from './error-definitions.js';
 export { SinkFanoutError } from './error-definitions.js';
 import { KafkaLakehouseError } from './errors.js';
+import { createBatchMapper } from './schema-registry.js';
 import { deduplicateBatch } from './batch.js';
 import { lowestNextOffset, mergeNextOffsets, offsetBigInt } from './offset-utils.js';
 import { checkTopicIdentity, resolveSource } from './source-identity.js';
@@ -320,6 +321,7 @@ export class KafkaLakehouseSink {
       sink: adapter.name,
       outcomes: new Array<MappingOutcome>(records.length),
     }));
+    const map = createBatchMapper();
     const total = records.length * this.sinkList.length;
     let next = 0;
     const mapNext = async (): Promise<void> => {
@@ -339,7 +341,7 @@ export class KafkaLakehouseSink {
           continue;
         }
         try {
-          const row = await mapRecord(record, source);
+          const row = await map(mapRecord, record, source);
           attempts[sinkIndex]!.outcomes[recordIndex] = { ok: true, row: row === undefined ? SKIPPED_ROW : row };
         } catch (error) {
           attempts[sinkIndex]!.outcomes[recordIndex] = { ok: false, record, error };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { IcebergSinkAdapter, KafkaLakehouseSink, SinkFanoutError, runKafkaJsSink } from '../dist/index.js';
+import { IcebergSinkAdapter, KafkaLakehouseSink, SinkFanoutError, runKafkaJsSink, schemaRegistryMapper } from '../dist/index.js';
 import { createBatchBuffer } from '../dist/kafka-batch-buffer.js';
 import { resolveDestinationRetry } from '../dist/destination-retry.js';
 import { DeterministicTopic, FakeKafkaJsConsumer } from './support/fake-kafka.mjs';
@@ -496,4 +496,29 @@ test('cached offsets from an earlier topic cannot confirm the first batch of its
   const replay = await writer.processBatch(first, { checkpoints });
   assert.equal(replay.safeOffsets.get(0), 1n);
   assert.equal(catalog.attempts, 2);
+});
+
+test('atomic Iceberg shares one decode per record across projections and conflict restaging', async () => {
+  const catalog = new Catalog();
+  catalog.beforeCommit = (attempt) => {
+    if (attempt === 1) throw { icebergCode: 'COMMIT_CONFLICT' };
+  };
+  const calls = [];
+  const map = schemaRegistryMapper({
+    async decode(bytes) {
+      calls.push(bytes[0]);
+      return { schemaType: 'AVRO', schemaId: 5, value: { id: BigInt(bytes[0]) } };
+    },
+  });
+  const writer = sink(catalog, {}, tables.map((table) => ({
+    ...table, mapRecord: map(({ value }) => ({ id: value.id, destination: table.name })),
+  })));
+  const batch = records.map((row) => ({ ...row, value: row.offset === 2n ? null : Buffer.of(Number(row.offset)) }));
+  const result = await writer.processBatch(batch);
+  assert.deepEqual(calls, [0, 1]);
+  assert.equal(catalog.attempts, 2);
+  assert.equal(result.safeOffsets.get(0), 3n);
+  for (const [destination, table] of catalog.published) {
+    assert.deepEqual(table.rows, [{ id: 0n, destination }, { id: 1n, destination }]);
+  }
 });

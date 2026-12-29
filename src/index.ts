@@ -2,6 +2,13 @@ export { KafkaLakehouseError, getSinkErrorCode } from './errors.js';
 export type { SinkErrorCode } from './errors.js';
 export type { DestinationRetryEvent, DestinationRetryOptions } from './destination-retry.js';
 export type { AtomicIcebergCatalog, AtomicIcebergTable } from './atomic-iceberg.js';
+export { schemaRegistryMapper } from './schema-registry.js';
+export type {
+  SchemaRegistryDecoder,
+  SchemaRegistryMapperOptions,
+  SchemaRegistryMessage,
+  SchemaRegistryProjection,
+} from './schema-registry.js';
 export { IcebergSinkAdapter } from './iceberg-sink.js';
 export type { IcebergSinkOptions } from './iceberg-sink.js';
 export { DeltaSinkAdapter } from './delta-sink.js';
@@ -56,3 +63,4 @@ export type {
   TopicResetApproval,
 } from './types.js';
 export { isKafkaLakehouseError } from './error-catalog.js';
+export { CassandraSinkAdapter, type CassandraSinkOptions, type CassandraStreamSession } from './cassandra-sink.js';

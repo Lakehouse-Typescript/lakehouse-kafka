@@ -1,18 +1,18 @@
-# Lakehouse Kafka — Kafka sink for Apache Iceberg and Delta Lake
+# Lakehouse Kafka
 
-Stream records from Kafka Platform or KafkaJS into Apache Iceberg and Delta Lake tables. Each destination saves its partition offsets with the data. The consumer group advances once all destinations confirm the batch.
+Write Kafka records to Apache Iceberg, Delta Lake and embedded Cassandra from Kafka Platform or KafkaJS. Each table saves its partition offsets with the data. The consumer group advances once every destination confirms the batch.
 
 Node.js 22.15+ · [`lakehouse-kafka` on npm](https://www.npmjs.com/package/lakehouse-kafka) · [Quick start](#quick-start-iceberg) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start (Iceberg)
 
-In a fresh directory, install the current releases of the sink and Iceberg library.
+Start in a fresh directory. You can try the sink with two sample records and a local SQLite catalog.
 
 ```sh
 npm install lakehouse-kafka@latest iceberg-typescript@latest
 ```
 
-Save this as `orders.mjs` to try a batch locally with a SQLite catalog. The example uses two sample Kafka records from partition zero.
+Save this as `orders.mjs`. It creates an Iceberg table and writes records from offsets `0` and `1` of partition `0`.
 
 ```js
 import { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
@@ -38,8 +38,8 @@ try {
 }
 ```
 
-Run `node orders.mjs`. The checkpoint prints `2n`, the next offset to read after committing offsets 0 and 1.
+Run `node orders.mjs` to print `2n`. The checkpoint stores the next offset to read, so this partition resumes at `2`.
 
 ## Guides
 
-[Connect a Kafka consumer](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md#quick-start-iceberg) · [Write to both formats](docs/local-workflow.md) · [Commit multiple Iceberg tables](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md#commit-multiple-iceberg-tables-together) · [Decode records](docs/schema-registry.md)
+[Connect a Kafka consumer](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md#quick-start-iceberg) · [Write to both formats](docs/local-workflow.md) · [Commit multiple Iceberg tables](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md#commit-multiple-iceberg-tables-together) · [Decode records](docs/schema-registry.md) · [Serve the latest order in Cassandra](docs/cassandra.md)
