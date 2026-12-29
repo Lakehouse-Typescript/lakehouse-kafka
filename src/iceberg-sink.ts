@@ -11,9 +11,9 @@ import {
   icebergHead,
   readIcebergCheckpoint,
 } from './iceberg-checkpoint.js';
-import { assertOffsetProgress, mergeNextOffsets, offsetBigInt, sortedOffsetObject } from './offset-utils.js';
+import { mergeNextOffsets, offsetBigInt, sortedOffsetObject } from './offset-utils.js';
 import {
-  batchOffsetRanges, isPickedOffset, reconcileOffsetRanges,
+  assertCheckpointProgress, batchOffsetRanges, isPickedOffset, reconcileOffsetRanges,
 } from './iceberg-offset-ranges.js';
 import {
   deterministicCommitId,
@@ -172,16 +172,19 @@ export class IcebergSinkAdapter {
   private readonly branch: string;
   private readonly conflictRetries: number;
   private readonly identityGuard = new TopicIdentityResetGuard();
+  private readonly observed = new Map<string, SinkCheckpoint>();
   private tableUuid: string | undefined;
   private readonly catalog: IcebergCatalogLike;
+  private readonly identifier: IcebergTableIdentifier;
 
   constructor(
     catalog: IcebergCatalogLike | IcebergLocalCatalogLike,
-    private readonly identifier: IcebergTableIdentifier,
+    identifier: IcebergTableIdentifier,
     private readonly source: Parameters<typeof resolveSource>[0],
     private readonly options: IcebergSinkOptions = {},
   ) {
     this.catalog = normalizeCatalog(catalog);
+    this.identifier = { namespace: [...identifier.namespace], name: identifier.name };
     const settings = resolveSinkAdapterSettings(options, 'iceberg');
     this.name = settings.name;
     this.branch = options.branch ?? 'main';
@@ -195,10 +198,16 @@ export class IcebergSinkAdapter {
   async checkpoint(source?: ResolvedKafkaSource): Promise<SinkCheckpoint> {
     const resolved = source ?? await this.resolvedSource();
     const { metadata } = await this.catalog.loadTableMetadata(this.identifier);
-    const { checkpoint, reset } = await this.checkpointStateForMetadata(resolved, metadata);
-    return reset
-      ? topicResetCheckpoint(this.name, resolved.topicIdentity, checkpoint.writerEpoch)
-      : checkpoint;
+    return (await this.checkpointStateForMetadata(resolved, metadata)).checkpoint;
+  }
+
+  /** @internal Remember a durable read or a published transaction, never its draft. */
+  confirmCheckpoint(source: ResolvedKafkaSource, checkpoint: SinkCheckpoint): void {
+    const stream = JSON.stringify([source.sourceId, source.topicIdentity]);
+    const previous = this.observed.get(stream);
+    if (previous) assertCheckpointProgress(previous, checkpoint);
+    // The caller owns the returned maps, including the nested cherry-pick ranges.
+    if (checkpoint.initialized) this.observed.set(stream, structuredClone(checkpoint));
   }
 
   private async checkpointStateForMetadata(
@@ -216,17 +225,21 @@ export class IcebergSinkAdapter {
       this.branch,
       this.options.initialization === 'allow-existing',
     );
+    const stored = checkpointFromPersisted(this.name, persisted);
+    const reset = await this.identityGuard.check(
+      stored,
+      source.topicIdentity,
+      this.options.acceptTopicReset,
+    );
+    const checkpoint = reset
+      ? topicResetCheckpoint(this.name, source.topicIdentity, stored.writerEpoch)
+      : stored;
+    this.confirmCheckpoint(source, checkpoint);
     assertSinkCheckpointInitialized(
       persisted !== undefined,
       this.hasBranchHistory(metadata),
       this.options.initialization,
       'Iceberg branch already has snapshots',
-    );
-    const checkpoint = checkpointFromPersisted(this.name, persisted);
-    const reset = await this.identityGuard.check(
-      checkpoint,
-      source.topicIdentity,
-      this.options.acceptTopicReset,
     );
     return { persisted, checkpoint, reset };
   }
@@ -249,16 +262,12 @@ export class IcebergSinkAdapter {
     if (fenceError) {
       throw fenceError;
     }
-    const startOffsets = reset ? new Map<number, bigint>() : previous.nextOffsets;
+    const startOffsets = previous.nextOffsets;
     // The coordinator omits fully covered partitions from the write candidates.
-    if (mappedFrom) assertOffsetProgress(this.name, mappedFrom.nextOffsets, startOffsets);
+    if (mappedFrom) assertCheckpointProgress(mappedFrom, previous);
     const accepted = candidatesAfterCheckpoint(candidates, startOffsets);
-    const newCandidates = reset ? accepted : accepted.filter(({ record }) =>
+    const newCandidates = accepted.filter(({ record }) =>
       !isPickedOffset(previous, record.partition, offsetBigInt(record.offset)));
-    if (mappedFrom?.pickedOffsets && newCandidates.some(({ record }) =>
-      isPickedOffset(mappedFrom, record.partition, offsetBigInt(record.offset)))) {
-      throw new KafkaLakehouseError('OFFSET_REGRESSION', `Picked offset for ${this.name} disappeared during mapping`);
-    }
     if (newCandidates.length === 0) {
       return { checkpoint: previous, insertedRows: 0, commitId, changed: false };
     }
@@ -360,6 +369,7 @@ export class IcebergSinkAdapter {
             'Iceberg did not persist the empty append checkpoint',
           );
         }
+        if (committedCheckpoint && !verifyEmpty) this.confirmCheckpoint(resolved, checkpoint);
         return { checkpoint, insertedRows, commitId };
       } catch (error) {
         if (hasWriteOutcome(error, 'COMMIT_STATE_UNKNOWN')) {

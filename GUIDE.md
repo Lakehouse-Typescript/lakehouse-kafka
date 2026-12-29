@@ -253,11 +253,13 @@ In this example only Delta is pending. Keep the source offset at the last
 position confirmed by both sinks. On replay, use the persisted checkpoints
 to identify the rows each sink still needs.
 
-If an Iceberg or Delta checkpoint moves backward between mapping and
-writing a partition, the sink reports `OFFSET_REGRESSION`. This also
-applies when a cherry-picked Iceberg offset used during mapping disappears.
-The runner stops without retrying or calling `onPoisonBatch` for this error.
-Reload the table checkpoints and replay from the earliest missing offset.
+An Iceberg adapter remembers confirmed offsets and cherry-picked ranges
+across batches, including atomic writes. A rollback that removes any of
+that progress raises `OFFSET_REGRESSION`, even on an idle partition. Both
+Iceberg and Delta also check progress between mapping and writing.
+The runner pauses for review and keeps the Kafka group offset in place.
+Verify the restored tables, create fresh adapters and replay from the
+earliest missing offset in each partition.
 
 If Iceberg reports `COMMIT_STATE_UNKNOWN`, the sink checks whether the table
 checkpoint covers the batch. If verification also reports an error, the

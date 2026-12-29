@@ -238,6 +238,30 @@ test('rolling back a covered partition during mapping aborts the other partition
   assert.equal(catalog.published.get('ledger').rows.length, 1);
 });
 
+for (const uncertain of [false, true]) {
+  test('atomic progress survives a rollback after ' + (uncertain ? 'verification' : 'commit'), async () => {
+    const catalog = new Catalog();
+    const writer = sink(catalog);
+    await writer.processBatch(records.slice(0, 1));
+    const backup = catalog.published.get('ledger');
+    if (uncertain) catalog.afterCommit = () => { throw { code: 'COMMIT_STATE_UNKNOWN' }; };
+    const result = await writer.processBatch(records.slice(1, 2));
+    result.statuses.get('ledger').checkpoint.nextOffsets.clear();
+    catalog.published.set('ledger', backup);
+    await assert.rejects(writer.processBatch(records.slice(2)), (error) => {
+      assert.equal(error.statuses.get('ledger').error.code, 'OFFSET_REGRESSION');
+      assert.equal(error.statuses.get('orders').state, 'pending');
+      return true;
+    });
+    assert.equal(catalog.attempts, 2);
+    assert.deepEqual(catalog.published.get('orders').rows, [{ id: 0n }, { id: 1n }]);
+    assert.deepEqual(catalog.published.get('ledger').rows, [{ id: 0n }]);
+    catalog.afterCommit = undefined;
+    await sink(catalog).processBatch(records);
+    for (const table of catalog.published.values()) assert.deepEqual(table.rows.map(r => r.id), [0n, 1n, 2n]);
+  });
+}
+
 test('a cached writer fence survives a restore with identical offsets', async () => {
   const catalog = new Catalog();
   const original = sink(catalog);

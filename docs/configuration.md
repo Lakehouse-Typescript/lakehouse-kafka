@@ -221,12 +221,17 @@ for review.
 
 Iceberg and Delta reload the table checkpoint when cached offsets cover an
 entire partition in a batch. Custom adapters can opt in with
-`revalidateOnReplay: true`. A Delta adapter with a table ID also remembers
-the offsets it has seen for each source and topic identity. If a restored
-copy has earlier offsets, the adapter raises `OFFSET_REGRESSION`. Verify the
-restored data, start a fresh adapter and replay from its durable checkpoint.
+`revalidateOnReplay: true`. Iceberg adapters and Delta adapters with a table
+ID remember confirmed offsets for each source and topic identity.
+Iceberg also tracks cherry-picked ranges until the contiguous checkpoint
+covers them. If a restored table loses any of that progress, the live adapter
+raises `OFFSET_REGRESSION`. This check covers every partition, even when the
+next batch touches only one of them.
 If a newer writer takes over during mapping, the older writer stops with
-`WRITER_FENCED` before quarantine or retry. Continue with the newer writer.
+`WRITER_FENCED` before quarantine or retry. A live Iceberg adapter also
+keeps this fence when a restored checkpoint has an earlier writer epoch
+at the same offsets. Verify the active deployment and continue with its
+current epoch.
 
 Custom adapters should set `checkpoint.sink` to their registered name on reads
 and writes. A different name raises `CHECKPOINT_SINK_MISMATCH`. Adapters that
@@ -235,9 +240,12 @@ Topic changes, destination mismatches and offset regressions pause delivery
 for review, including when reported during mapping or recovery.
 
 After an upgrade, run once with the old `groupId` before changing it.
-After a rollback or branch promotion, Iceberg resumes from the latest Kafka
-checkpoint in the selected branch’s snapshot history. Replay from that
-checkpoint to restore records removed by the branch change.
+After a rollback or branch promotion, verify the restored data and create
+fresh adapters. Load fresh checkpoints with `await sink.checkpoints()`.
+Iceberg reads the latest Kafka checkpoint in the selected branch’s snapshot
+history. Replay from that checkpoint to restore records removed by the
+branch change. For example, if a rollback keeps offset 0 and removes
+offset 1, resume at 1 before sending offset 2.
 
 Retain the latest Kafka snapshot and its descendants through the next sink
 commit. New writers also save the snapshot ID in the branch property when

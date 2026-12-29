@@ -3,10 +3,10 @@ import { SinkFanoutError, unconfirmedProgress } from './error-definitions.js';
 export { SinkFanoutError } from './error-definitions.js';
 import { KafkaLakehouseError } from './errors.js';
 import { deduplicateBatch } from './batch.js';
-import { assertOffsetProgress, lowestNextOffset, mergeNextOffsets, offsetBigInt } from './offset-utils.js';
+import { lowestNextOffset, mergeNextOffsets, offsetBigInt } from './offset-utils.js';
 import { checkTopicIdentity, resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
-import { isPickedOffset } from './iceberg-offset-ranges.js';
+import { assertCheckpointProgress, isPickedOffset } from './iceberg-offset-ranges.js';
 import { writerEpochError } from './sink-utils.js';
 import { requiresCheckpointReview } from './write-outcome.js';
 import type {
@@ -484,7 +484,7 @@ export class KafkaLakehouseSink {
         try {
           const cached = before.get(adapter.name);
           const current = await readCheckpoint(adapter, source);
-          if (cached) assertOffsetProgress(adapter.name, cached.nextOffsets, current.nextOffsets);
+          if (cached) assertCheckpointProgress(cached, current);
           before.set(adapter.name, current);
         } catch (error) {
           beforeFailures.set(adapter.name, error);

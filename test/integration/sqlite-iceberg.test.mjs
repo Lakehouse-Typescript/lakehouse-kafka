@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { IcebergSinkAdapter } from '../../dist/index.js';
+import { IcebergSinkAdapter, KafkaLakehouseSink } from '../../dist/index.js';
 import { SKIPPED_ROW } from '../../dist/skipped-row.js';
 
 const { SQLiteCatalog } = await import(
@@ -29,7 +29,7 @@ async function fixture(t) {
   const open = (options) => new IcebergSinkAdapter(catalog, identifier, source, options);
   const table = () => catalog.loadTable(identifier);
   const ids = async () => (await Array.fromAsync((await table()).scan())).map((row) => row.id).sort();
-  return { open, table, ids };
+  return { open, table, ids, source };
 }
 
 const record = (offset, partition = 0) => ({
@@ -53,6 +53,28 @@ test('commits SQLite rows and checkpoints together and resumes without duplicate
   await restarted.writeBatch([record(3)], [SKIPPED_ROW]);
   assert.equal((await restarted.checkpoint()).nextOffsets.get(0), 4n);
   assert.deepEqual(await ids(), [1n, 2n, 3n]);
+});
+
+test('a live sink stops on rollback and a fresh sink replays the missing rows', async (t) => {
+  const { open, table, ids, source } = await fixture(t);
+  const writer = () => new KafkaLakehouseSink(source, [{
+    adapter: open(), mapRecord: ({ offset }) => ({ id: BigInt(offset) }),
+  }], { onPoisonBatch: () => assert.fail('A rollback requires operator review') });
+  const sink = writer();
+  await sink.processBatch([record(0)]);
+  const first = (await table()).currentSnapshot()['snapshot-id'];
+  const committed = await sink.processBatch([record(1)]);
+  assert.equal(committed.safeOffsets.get(0), 2n);
+  await (await table()).rollback(first);
+
+  await assert.rejects(sink.processBatch([record(2)]),
+    error => error.statuses.get('iceberg').error.code === 'OFFSET_REGRESSION');
+  assert.deepEqual(await ids(), [0n]);
+  const resumed = writer();
+  assert.equal((await resumed.checkpoints()).get('iceberg').nextOffsets.get(0), 1n);
+  assert.equal((await resumed.processBatch([record(1), record(2)])).safeOffsets.get(0), 3n);
+  assert.equal((await resumed.processBatch([record(1)])).statuses.get('iceberg').insertedRows, 0);
+  assert.deepEqual(await ids(), [0n, 1n, 2n]);
 });
 
 test('promoting a branch with the same final Kafka batch replays only its missing partition', async (t) => {

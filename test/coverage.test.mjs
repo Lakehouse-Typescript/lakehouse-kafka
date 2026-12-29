@@ -826,6 +826,26 @@ class MemoryIcebergCatalog {
 
 const tableIdentifier = { namespace: ['stream'], name: 'orders' };
 
+test('Iceberg keeps writes and checkpoints on the configured table when its identifier is reused', async () => {
+  const catalog = new MemoryIcebergCatalog();
+  const identifier = structuredClone(tableIdentifier);
+  const sink = new IcebergSinkAdapter({
+    transaction(id, work) {
+      assert.deepEqual(id, tableIdentifier);
+      return catalog.transaction(id, work);
+    },
+    loadTableMetadata(id) {
+      assert.deepEqual(id, tableIdentifier);
+      return catalog.loadTableMetadata(id);
+    },
+  }, identifier, sourceInput);
+  const pending = sink.writeBatch([record()], [{ id: 1 }]);
+  identifier.name = 'customers';
+  identifier.namespace[0] = 'archive';
+  assert.equal((await pending).insertedRows, 1);
+  assert.equal((await sink.checkpoint()).nextOffsets.get(0), 1n);
+});
+
 function runnerSink(overrides = {}) {
   let source = { topic: 'orders', groupId: 'orders-group', topicIdentity: 'incarnation-1', sourceId: 'orders' };
   return {
@@ -1202,10 +1222,16 @@ for (const name of ['iceberg', 'delta']) {
       return true;
     });
     assert.equal(decisions, 0);
-    assert.equal((await ahead.checkpoint()).nextOffsets.size, 0);
+    if (name === 'iceberg') await assert.rejects(ahead.checkpoint(), { code: 'OFFSET_REGRESSION' });
+    else assert.equal((await ahead.checkpoint()).nextOffsets.size, 0);
     assert.equal(name === 'iceberg' ? catalog.appendCalls.length : table.state.rows.length, 0);
 
-    const replay = await sink.processBatch(records);
+    const resumed = new KafkaLakehouseSink(sourceInput, [
+      { adapter: new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput), mapRecord },
+      { adapter: delta, mapRecord },
+    ]);
+    assert.equal((await resumed.checkpoints()).get(name).nextOffsets.size, 0);
+    const replay = await resumed.processBatch(records);
     assert.equal(replay.safeOffsets.get(0), 2n);
     assert.deepEqual(table.state.rows, records.map(mapRecord));
     assert.deepEqual(catalog.appendCalls.flatMap(({ rows }) => rows), records.map(mapRecord));
@@ -1440,6 +1466,116 @@ test('a successor taking over during mapping fences the old writer before quaran
     return true;
   });
   assert.deepEqual(table.state.rows, [{ id: 1 }]);
+});
+
+for (const uncertain of [false, true]) {
+  test('Iceberg guards all partitions after ' + (uncertain ? 'verification' : 'commit'), async () => {
+    const catalog = new MemoryIcebergCatalog();
+    const adapter = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+    await adapter.writeBatch([record()], [{}]);
+    const original = catalog.metadata;
+    if (uncertain) catalog.afterTransactionFailures.push({ code: 'COMMIT_STATE_UNKNOWN' });
+    const result = await adapter.writeBatch([record(1, '7')], [{}]);
+    result.checkpoint.nextOffsets.clear();
+    catalog.metadata = original;
+    await assert.rejects(adapter.writeBatch([record(0, '1')], [{}]), { code: 'OFFSET_REGRESSION' });
+    await assert.rejects(adapter.checkpoint(), { code: 'OFFSET_REGRESSION' });
+    assert.equal(catalog.appendCalls.length, 2);
+  });
+}
+
+test('Iceberg keeps independent progress for each source and approved topic incarnation', async () => {
+  const catalog = new MemoryIcebergCatalog();
+  const adapter = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput, {
+    acceptTopicReset: () => true, initialization: 'allow-existing',
+  });
+  await adapter.writeBatch([record(0, '5')], [{}]);
+  const other = await resolveSource({ ...sourceInput, sourceId: 'other' });
+  await adapter.writeBatch([record()], [{}], 0n, other);
+  const original = catalog.metadata;
+  const replacement = await resolveSource({ ...sourceInput, topicIdentity: 'incarnation-2' });
+  assert.equal((await adapter.checkpoint(replacement)).nextOffsets.size, 0);
+  await adapter.writeBatch([record()], [{}], 0n, replacement);
+  assert.equal((await adapter.checkpoint(other)).nextOffsets.get(0), 1n);
+  catalog.metadata = original;
+  await assert.rejects(adapter.checkpoint(replacement), { code: 'OFFSET_REGRESSION' });
+  assert.equal((await adapter.checkpoint()).nextOffsets.get(0), 6n);
+});
+
+test('a restored checkpoint with identical offsets preserves the live Iceberg writer fence', async () => {
+  const catalog = new MemoryIcebergCatalog();
+  const adapter = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+  await adapter.writeBatch([record()], [{}], 9n);
+  const backup = new MemoryIcebergCatalog();
+  await new IcebergSinkAdapter(backup, tableIdentifier, sourceInput).writeBatch([record()], [{}], 3n);
+  catalog.metadata = backup.metadata;
+  await assert.rejects(adapter.writeBatch([record(0, '1')], [{}], 3n), { code: 'WRITER_FENCED' });
+  assert.equal(catalog.appendCalls.length, 1);
+});
+
+test('Iceberg preserves observed cherry-picks until the contiguous checkpoint covers them', async () => {
+  const key = icebergCheckpointKey(await resolveSource(sourceInput));
+  const metadata = (offset, ranges) => ({
+    'current-snapshot-id': 1n,
+    snapshots: [{ 'snapshot-id': 1n, summary: {
+      [key]: persisted({ nextOffsets: { 0: String(offset) }, pendingOffsets: ranges }),
+    } }],
+  });
+  const catalog = new MemoryIcebergCatalog(metadata(1, [[0, '3', '7'], [0, '9', '15']]));
+  const adapter = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+  const observed = await adapter.checkpoint();
+  observed.pickedOffsets.get(0)[0].nextOffset = 4n;
+  observed.pickedOffsets.delete(0);
+  for (const ranges of [
+    [[0, '3', '4'], [0, '5', '7'], [0, '9', '15']],
+    [[0, '3', '7'], [0, '9', '14']],
+    [[0, '3', '7'], [0, '10', '15']],
+  ]) {
+    catalog.metadata = metadata(1, ranges);
+    await assert.rejects(adapter.writeBatch([record(1)], [{}]), { code: 'OFFSET_REGRESSION' });
+  }
+  assert.equal(catalog.appendCalls.length, 0);
+  catalog.metadata = metadata(1, [[0, '2', '7'], [0, '9', '16']]);
+  await adapter.checkpoint();
+  catalog.metadata = metadata(7, [[0, '9', '16']]);
+  await adapter.checkpoint();
+  catalog.metadata = metadata(16, []);
+  assert.equal((await adapter.checkpoint()).nextOffsets.get(0), 16n);
+});
+
+test('a fresh Iceberg writer validates cached cherry-picks on replay and before staging', async () => {
+  const key = icebergCheckpointKey(await resolveSource(sourceInput));
+  const catalog = new MemoryIcebergCatalog({
+    'current-snapshot-id': 1n,
+    snapshots: [{ 'snapshot-id': 1n, summary: { [key]: persisted({ nextOffsets: { 0: '1' } }) } }],
+  });
+  const previous = checkpoint('iceberg', new Map([[0, 1n]]), {
+    pickedOffsets: indexOffsetRanges([[1, '9223372036854775800', '9223372036854775807']]),
+  });
+  const checkpoints = new Map([['iceberg', previous]]);
+  const adapter = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+  const sink = new KafkaLakehouseSink(sourceInput, [{ adapter, mapRecord: () => ({}) }]);
+  for (const offset of ['0', '1']) {
+    await assert.rejects(sink.processBatch([record(0, offset)], { checkpoints }),
+      error => error.statuses.get('iceberg').error.code === 'OFFSET_REGRESSION');
+  }
+  assert.equal(catalog.appendCalls.length, 0);
+});
+
+test('an aborted Iceberg draft leaves the same adapter ready to retry', async () => {
+  const catalog = new MemoryIcebergCatalog();
+  const adapter = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+  await adapter.writeBatch([record()], [{}]);
+  const committed = catalog.metadata;
+  catalog.transaction = async (id, work) => {
+    delete catalog.transaction;
+    await catalog.transaction(id, work);
+    catalog.metadata = committed;
+    throw { code: 'COMMIT_STATE_UNKNOWN' };
+  };
+  await assert.rejects(adapter.writeBatch([record(0, '1')], [{}]), { code: 'COMMIT_STATE_UNKNOWN' });
+  assert.equal((await adapter.checkpoint()).nextOffsets.get(0), 1n);
+  assert.equal((await adapter.writeBatch([record(0, '1')], [{}])).insertedRows, 1);
 });
 
 test('a same-ID Delta restore pauses the live stream until a fresh adapter replays it', async () => {

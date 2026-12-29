@@ -125,6 +125,9 @@ export class AtomicIcebergWriter {
         if (results.length !== batches.length) {
           throw new KafkaLakehouseError('INVALID_CHECKPOINT', 'Incomplete Iceberg transaction');
         }
+        for (const [index, { adapter }] of batches.entries()) {
+          adapter.confirmCheckpoint(source, results[index]!.checkpoint);
+        }
         return results;
       } catch (error) {
         if (hasWriteOutcome(error, 'COMMIT_STATE_UNKNOWN')) {

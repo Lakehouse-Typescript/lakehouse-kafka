@@ -1,4 +1,5 @@
-import { offsetBigInt } from './offset-utils.js';
+import { KafkaLakehouseError } from './errors.js';
+import { assertOffsetProgress, offsetBigInt } from './offset-utils.js';
 import type { KafkaRecord, OffsetRange, SinkCheckpoint } from './types.js';
 
 export type StoredOffsetRange = readonly [number, string, string];
@@ -112,4 +113,34 @@ export function isPickedOffset(checkpoint: SinkCheckpoint, partition: number, of
     }
   }
   return false;
+}
+
+/** A published range can join the contiguous prefix or a larger merged range. */
+export function assertCheckpointProgress(previous: SinkCheckpoint, current: SinkCheckpoint): void {
+  assertOffsetProgress(previous.sink, previous.nextOffsets, current.nextOffsets);
+  if (current.writerEpoch < previous.writerEpoch) {
+    throw new KafkaLakehouseError(
+      'WRITER_FENCED',
+      `Checkpoint for ${previous.sink} moved back from writer epoch ${previous.writerEpoch} to ${current.writerEpoch}`,
+    );
+  }
+  if (!previous.pickedOffsets) return;
+  for (const [partition, ranges] of previous.pickedOffsets) {
+    const next = current.nextOffsets.get(partition) ?? 0n;
+    const retained = current.pickedOffsets?.get(partition) ?? [];
+    let index = 0;
+    for (const range of ranges) {
+      if (range.nextOffset <= next) continue;
+      // Both lists are sorted and coalesced. Compare whole intervals even for very large offsets.
+      while (index < retained.length && retained[index]!.nextOffset <= range.firstOffset) index++;
+      const match = retained[index];
+      if (!match || match.firstOffset > range.firstOffset || match.nextOffset < range.nextOffset) {
+        throw new KafkaLakehouseError(
+          'OFFSET_REGRESSION',
+          `Checkpoint for ${previous.sink} partition ${partition} lost picked offsets ` +
+            `in [${range.firstOffset}, ${range.nextOffset})`,
+        );
+      }
+    }
+  }
 }
