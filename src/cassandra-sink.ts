@@ -2,6 +2,7 @@ import { assertRecordsMatchTopic, candidatesAfterCheckpoint, deduplicateCandidat
 import { KafkaLakehouseError } from './errors.js';
 import { assertOffsetProgress, offsetBigInt } from './offset-utils.js';
 import { normalizeWriterEpoch, resolveSinkAdapterSettings, writerEpochError } from './sink-utils.js';
+import { encodeStreamCheckpoint, parseStreamCheckpoint } from './stream-checkpoint.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { deterministicCommitId, resolveSource } from './source-identity.js';
 import type { CommitResult, KafkaRecord, KafkaSource, ResolvedKafkaSource, SinkAdapter, SinkCheckpoint } from './types.js';
@@ -33,32 +34,6 @@ function identifier(name: string): string {
     throw new KafkaLakehouseError('INVALID_ARGUMENT', 'Expected a nonempty Cassandra identifier');
   }
   return '"' + name.replaceAll('"', '""') + '"';
-}
-
-function encode(source: ResolvedKafkaSource, offsets: ReadonlyMap<number, bigint>, epoch: bigint): string {
-  return JSON.stringify({
-    v: 1, topic: source.topic, identity: source.topicIdentity, epoch: String(epoch),
-    offsets: [...offsets].map(([partition, next]) => [partition, String(next)]),
-  });
-}
-
-function parse(name: string, source: ResolvedKafkaSource, saved: string | null): SinkCheckpoint {
-  const nextOffsets = new Map<number, bigint>();
-  if (saved === null) return { sink: name, nextOffsets, writerEpoch: 0n, initialized: false };
-  const invalid = () => new KafkaLakehouseError('INVALID_CHECKPOINT', 'Invalid Cassandra checkpoint for ' + name);
-  let value;
-  try { value = JSON.parse(saved); } catch { throw invalid(); }
-  if (value?.v !== 1 || value.topic !== source.topic || typeof value.identity !== 'string' || !value.identity ||
-      typeof value.epoch !== 'string' || !/^\d+$/u.test(value.epoch) || !Array.isArray(value.offsets)) throw invalid();
-  for (const entry of value.offsets) {
-    if (!Array.isArray(entry) || entry.length !== 2 || !Number.isSafeInteger(entry[0]) || entry[0] < 0 ||
-      nextOffsets.has(entry[0]) || typeof entry[1] !== 'string' || !/^\d+$/u.test(entry[1])) throw invalid();
-    nextOffsets.set(entry[0], BigInt(entry[1]));
-  }
-  if (value.identity !== source.topicIdentity) {
-    throw new KafkaLakehouseError('TOPIC_RECREATED', 'Cassandra checkpoint belongs to a different topic identity');
-  }
-  return { sink: name, topicIdentity: value.identity, nextOffsets, writerEpoch: BigInt(value.epoch), initialized: true };
 }
 
 /** Commit ordered upserts and partition offsets in one embedded Cassandra journal frame. */
@@ -95,7 +70,7 @@ export class CassandraSinkAdapter implements SinkAdapter {
     if (token.tableId !== this.tableId) {
       throw new KafkaLakehouseError('TABLE_REPLACED', 'Cassandra table ID changed for ' + this.table);
     }
-    const checkpoint = parse(this.name, source, token.value);
+    const checkpoint = parseStreamCheckpoint('Cassandra', this.name, source, token.value);
     if (this.observed?.key === key) {
       assertOffsetProgress(this.name, this.observed.offsets, checkpoint.nextOffsets);
       if (this.observed.epoch > checkpoint.writerEpoch) {
@@ -142,7 +117,7 @@ export class CassandraSinkAdapter implements SinkAdapter {
       });
       statements.push({ cql: this.insert, params });
     }
-    if (!this.session.commitStreamBatch(this.table, key, token, encode(resolved, offsets, epoch), statements)) {
+    if (!this.session.commitStreamBatch(this.table, key, token, encodeStreamCheckpoint(resolved, offsets, epoch), statements)) {
       throw new KafkaLakehouseError('COMMIT_CONFLICT', 'Cassandra checkpoint changed while mapping ' + this.table);
     }
     this.observed = { key, offsets: new Map(offsets), epoch };

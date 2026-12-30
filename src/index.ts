@@ -64,3 +64,4 @@ export type {
 } from './types.js';
 export { isKafkaLakehouseError } from './error-catalog.js';
 export { CassandraSinkAdapter, type CassandraSinkOptions, type CassandraStreamSession } from './cassandra-sink.js';
+export { PaimonSinkAdapter, type PaimonSinkOptions, type PaimonTableLike } from './paimon-sink.js';

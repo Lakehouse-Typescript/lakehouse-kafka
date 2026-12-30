@@ -275,6 +275,7 @@ Switch on `progress.state`. A `confirmed` sink always has a durable `checkpoint`
 
 For Avro, JSON Schema, and Protobuf records, see
 [Schema Registry decoding](docs/schema-registry.md).
+To keep an audit log and serve current values by key, [write both Paimon tables](docs/paimon.md).
 
 Generate the public TypeScript API reference with `npm run docs:api`. CI
 uploads the HTML as the `api-reference` artifact.

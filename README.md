@@ -1,6 +1,6 @@
 # Lakehouse Kafka
 
-Write Kafka records to Apache Iceberg, Delta Lake and embedded Cassandra from Kafka Platform or KafkaJS. Each table saves its partition offsets with the data. The consumer group advances once every destination confirms the batch.
+Write Kafka records to Apache Iceberg, Delta Lake, Apache Paimon and embedded Cassandra from Kafka Platform or KafkaJS. Each table saves its partition offsets with the data. The consumer group advances once every destination confirms the batch.
 
 Node.js 22.15+ · [`lakehouse-kafka` on npm](https://www.npmjs.com/package/lakehouse-kafka) · [Quick start](#quick-start-iceberg) · [Next step](#check-a-restart) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -46,4 +46,4 @@ The [Kafka sink walkthrough](https://github.com/Lakehouse-Typescript/lakehouse-e
 
 ## Guides
 
-[Connect a Kafka consumer](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md#quick-start-iceberg) · [Write to both formats](docs/local-workflow.md) · [Commit multiple Iceberg tables](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md#commit-multiple-iceberg-tables-together) · [Decode records](docs/schema-registry.md) · [Serve the latest order in Cassandra](docs/cassandra.md)
+[Connect a Kafka consumer](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md#quick-start-iceberg) · [Write to both formats](docs/local-workflow.md) · [Commit multiple Iceberg tables](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md#commit-multiple-iceberg-tables-together) · [Decode records](docs/schema-registry.md) · [Resume a Paimon stream](docs/paimon.md) · [Serve the latest order in Cassandra](docs/cassandra.md)

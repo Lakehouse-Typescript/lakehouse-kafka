@@ -11,6 +11,7 @@
 ## Save progress with data
 
 - Commit Iceberg checkpoints alongside the rows and store Delta positions in transaction markers.
+- [Write Paimon append and primary-key tables](docs/paimon.md) and resume after filtering and compaction.
 - [Keep a current order in embedded Cassandra](docs/cassandra.md) with ordered upserts and checkpoints in one journal frame.
 - [Publish multiple Iceberg tables and their checkpoints in one catalog transaction](GUIDE.md#commit-multiple-iceberg-tables-together).
 - Advance the consumer group offset once all selected tables confirm their writes.
