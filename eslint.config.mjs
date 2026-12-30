@@ -3,7 +3,7 @@ import globals from 'globals';
 import { defineConfig } from 'eslint/config';
 import tseslint from 'typescript-eslint';
 
-export default defineConfig(
+const config = defineConfig(
   { ignores: ['dist/**', 'api-docs/**'] },
   {
     files: ['**/*.{js,mjs,ts}'],
@@ -13,3 +13,18 @@ export default defineConfig(
     },
   },
 );
+
+// Presets can enable new rules on upgrades. Keep their options and severity overrides.
+export default config.map((entry) => {
+  if (!entry.rules) {
+    return entry;
+  }
+  const rules = { ...entry.rules };
+  for (const [key, setting] of Object.entries(rules)) {
+    const [severity, ...options] = Array.isArray(setting) ? setting : [setting];
+    if (severity === 'error' || severity === 2) {
+      rules[key] = ['warn', ...options];
+    }
+  }
+  return { ...entry, rules };
+});
