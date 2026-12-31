@@ -265,11 +265,19 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       for (const { record, row } of candidates) {
         const offset = offsetBigInt(record.offset);
         // Compare with the durable checkpoint, even for out-of-order batches.
-        if (offset < previousOffset) continue;
-        if (offset >= nextOffset) nextOffset = offset + 1n;
-        if (row !== SKIPPED_ROW) acceptedRows.push(row);
+        if (offset < previousOffset) {
+          continue;
+        }
+        if (offset >= nextOffset) {
+          nextOffset = offset + 1n;
+        }
+        if (row !== SKIPPED_ROW) {
+          acceptedRows.push(row);
+        }
       }
-      if (nextOffset === previousOffset) return 0;
+      if (nextOffset === previousOffset) {
+        return 0;
+      }
       const appId = deltaAppId(source, writerEpoch, partition);
       try {
         const updated = await this.table.append(acceptedRows, {

@@ -125,8 +125,12 @@ export function deterministicCommitId(
     if (!range) {
       ranges.set(record.partition, { first: offset, last: offset });
     } else {
-      if (offset < range.first) range.first = offset;
-      if (offset > range.last) range.last = offset;
+      if (offset < range.first) {
+        range.first = offset;
+      }
+      if (offset > range.last) {
+        range.last = offset;
+      }
     }
   }
   const suffix = [...ranges].sort(([left], [right]) => left - right)

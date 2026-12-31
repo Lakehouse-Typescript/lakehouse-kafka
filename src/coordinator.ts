@@ -341,10 +341,14 @@ export class KafkaLakehouseSink {
       }
     };
     const workers: Promise<void>[] = [];
-    while (next < total && workers.length < this.mappingConcurrency) workers.push(mapNext());
+    while (next < total && workers.length < this.mappingConcurrency) {
+      workers.push(mapNext());
+    }
     await Promise.all(workers);
     // Async projections can finish in any order. Report failures in delivery order.
-    for (const { failures } of attempts) failures.sort((left, right) => left.index - right.index);
+    for (const { failures } of attempts) {
+      failures.sort((left, right) => left.index - right.index);
+    }
     return attempts;
   }
 
@@ -565,10 +569,14 @@ export class KafkaLakehouseSink {
       // A failure in any projection skips this position in every destination.
       const skippedIndices = new Set<number>();
       for (const { failures } of mappingAttempts) {
-        for (const { index } of failures) skippedIndices.add(index);
+        for (const { index } of failures) {
+          skippedIndices.add(index);
+        }
       }
       for (const { rows } of mappingAttempts) {
-        for (const index of skippedIndices) rows[index] = SKIPPED_ROW;
+        for (const index of skippedIndices) {
+          rows[index] = SKIPPED_ROW;
+        }
       }
     }
 

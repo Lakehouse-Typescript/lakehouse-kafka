@@ -270,10 +270,16 @@ export class IcebergSinkAdapter {
     for (const { record, row } of candidates) {
       const { partition } = record;
       const offset = offsetBigInt(record.offset);
-      if (offset < (startOffsets.get(partition) ?? 0n) || isPickedOffset(previous, partition, offset)) continue;
-      if (offset >= (nextOffsets.get(partition) ?? 0n)) nextOffsets.set(partition, offset + 1n);
+      if (offset < (startOffsets.get(partition) ?? 0n) || isPickedOffset(previous, partition, offset)) {
+        continue;
+      }
+      if (offset >= (nextOffsets.get(partition) ?? 0n)) {
+        nextOffsets.set(partition, offset + 1n);
+      }
       acceptedRecords.push(record);
-      if (row !== SKIPPED_ROW) acceptedRows.push(row);
+      if (row !== SKIPPED_ROW) {
+        acceptedRows.push(row);
+      }
     }
     if (acceptedRecords.length === 0) {
       return { checkpoint: previous, insertedRows: 0, commitId, changed: false };

@@ -131,7 +131,9 @@ function deduplicateEntries<Value>(
       }
       offsets.set(offset, uniqueRecords.length);
     }
-    if (offset >= next) target.set(partition, offset + 1n);
+    if (offset >= next) {
+      target.set(partition, offset + 1n);
+    }
     uniqueRecords.push(record);
     uniqueValues.push(value);
   }

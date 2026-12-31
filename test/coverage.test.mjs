@@ -899,15 +899,21 @@ test('fan-out orders async failures by input and quarantines shared failures at 
     {
       adapter: new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput),
       mapRecord({ offset }) {
-        if (offset === '0') return new Promise((_, reject) => setImmediate(() => reject(new Error('late'))));
-        if (offset === '1') throw new Error('early');
+        if (offset === '0') {
+          return new Promise((_, reject) => setImmediate(() => reject(new Error('late'))));
+        }
+        if (offset === '1') {
+          throw new Error('early');
+        }
         return Promise.resolve({ id: offset });
       },
     },
     {
       adapter: new DeltaSinkAdapter(table, sourceInput),
       mapRecord({ offset }) {
-        if (offset === '1') return Promise.reject(new Error('shared'));
+        if (offset === '1') {
+          return Promise.reject(new Error('shared'));
+        }
         return { id: offset };
       },
     },
