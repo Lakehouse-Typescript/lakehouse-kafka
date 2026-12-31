@@ -86,6 +86,11 @@ configured threshold. With a 500 ms wait, batches arriving more than 500 ms
 apart can be written separately. Use observed batch sizes and freshness
 needs to choose the wait.
 
+With Kafka Platform, `runKafkaClientSink` also flushes as soon as every
+partition in the current concurrent group has queued its records or finished.
+The client waits for those writes before delivering another group, so waiting
+longer cannot fill the batch. KafkaJS continues to use the size and time limits.
+
 When a run processes a bounded set of records, it may finish below the record
 threshold. Set a shorter wait if that final batch should reach the table sooner:
 

@@ -56,10 +56,20 @@ function encodeRanges(ranges: readonly OffsetRange[]): StoredOffsetRange[] {
 export function batchOffsetRanges(
   records: readonly Pick<KafkaRecord, 'partition' | 'offset'>[],
 ): StoredOffsetRange[] {
-  return encodeRanges(mergeRanges(records.map(({ partition, offset }) => {
-    const firstOffset = offsetBigInt(offset);
-    return { partition, firstOffset, nextOffset: firstOffset + 1n };
-  })));
+  // Kafka normally delivers contiguous runs. Sort and merge only the runs,
+  // preserving holes and handling out-of-order input from direct callers.
+  const ranges: OffsetRange[] = [];
+  let run: { partition: number; firstOffset: bigint; nextOffset: bigint } | undefined;
+  for (const { partition, offset } of records) {
+    const position = offsetBigInt(offset);
+    if (run?.partition === partition && run.nextOffset === position) {
+      run.nextOffset = position + 1n;
+    } else {
+      run = { partition, firstOffset: position, nextOffset: position + 1n };
+      ranges.push(run);
+    }
+  }
+  return encodeRanges(mergeRanges(ranges));
 }
 
 /** Advance only through covered positions, retaining published ranges beyond a gap. */

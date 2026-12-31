@@ -258,6 +258,50 @@ test('Kafka Platform runner omits empty headers when mapping records', async () 
   assert.equal(observed[0].headers, undefined);
 });
 
+test('a partial native poll flushes each concurrent group without waiting for the batch timer', async () => {
+  const assignment = [0, 1, 2].map((partition) => ({ topic: source.topic, partition }));
+  const records = assignment.map((entry) => ({
+    ...entry, offset: 0n, timestamp: 1n, key: null, value: Uint8Array.of(entry.partition), headers: [],
+  }));
+  const { client, state } = makeNativeClient({ assignment, records });
+  const controller = new AbortController();
+  const run = runKafkaClientSink(client, makeSink(), {
+    signal: controller.signal,
+    maxBatchWaitMs: 60_000,
+    partitionsConsumedConcurrently: 2,
+  });
+  try {
+    await state.firstPollReturned.promise;
+    // All operations in this fixture are microtasks. No clock advance should be necessary.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(state.commits.map((batch) => batch.map(({ partition }) => partition)), [[0, 1], [2]]);
+    assert.ok(state.commits.flat().every(({ offset }) => offset === 1n));
+  } finally {
+    controller.abort();
+    await run;
+  }
+});
+
+test('a skipped partition does not strand a ready partition in the same native poll', async () => {
+  const assignment = [{ topic: source.topic, partition: 0 }];
+  const records = [0, 1].map((partition) => ({
+    topic: source.topic, partition, offset: 0n, timestamp: 1n, key: null, value: null, headers: [],
+  }));
+  const { client, state } = makeNativeClient({ assignment, records });
+  const controller = new AbortController();
+  const run = runKafkaClientSink(client, makeSink(), {
+    signal: controller.signal, maxBatchWaitMs: 60_000, partitionsConsumedConcurrently: 2,
+  });
+  try {
+    await state.firstPollReturned.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(state.commits, [[{ topic: source.topic, partition: 0, offset: 1n }]]);
+  } finally {
+    controller.abort();
+    await run;
+  }
+});
+
 test('Kafka Platform runner groups records from the same partition into one batch', async () => {
   const observed = [];
   const { client, state } = makeNativeClient({ records: [

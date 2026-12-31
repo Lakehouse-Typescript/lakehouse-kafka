@@ -52,6 +52,7 @@ export interface KafkaSinkBatchContext {
   readonly isStale: () => boolean;
   readonly resolveThrough: (offset: string) => void;
   readonly heartbeat: () => Promise<void>;
+  readonly onBuffered?: () => void;
 }
 
 export interface KafkaSinkConsumerEvents {
@@ -149,6 +150,7 @@ function timestampOffsetsByPartition(offsets: unknown): Map<number, bigint> {
 export interface KafkaSinkConsumeOptions {
   readonly partitionsConsumedConcurrently?: number;
   readonly eachBatch: (payload: KafkaSinkBatchContext) => Promise<void>;
+  readonly flush: () => Promise<void>;
 }
 
 export const DEFAULT_MAX_BUFFERED_RECORDS = 5_000;
@@ -833,6 +835,7 @@ export async function runKafkaSink(
     }
     const runPromise = consumer.consume({
       partitionsConsumedConcurrently,
+      flush: batchBuffer.flush,
       eachBatch: async (payload) => {
         try {
           const { batch, isRunning, isStale } = payload;
@@ -918,7 +921,9 @@ export async function runKafkaSink(
           if (!isBatchCurrent()) {
             return;
           }
-          await batchBuffer!.enqueue({ payload, records: recordsFromBatch(batch), isAssigned });
+          const written = batchBuffer!.enqueue({ payload, records: recordsFromBatch(batch), isAssigned });
+          payload.onBuffered?.();
+          await written;
           if (isBatchCurrent()) {
             const durableNext = minimumCheckpoint(currentCheckpoints, batch.partition, safeStart);
             partitionProgress.advanceFilteredNext(batch.partition, durableNext);

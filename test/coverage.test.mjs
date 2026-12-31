@@ -463,6 +463,36 @@ test('Iceberg sink skips a picked row that is already in the destination table',
   ]);
 });
 
+test('deduplication keeps topic and partition boundaries with mixed and out-of-order offsets', () => {
+  const position = 9_007_199_254_740_993n;
+  const first = record(0, position.toString(), 'events', 'a');
+  const batch = [
+    first, { ...first, partition: 1 }, { ...first, topic: 'other' },
+    { ...first, offset: position - 1n }, { ...first, offset: 0 },
+  ];
+  const replay = [...batch, { ...first, offset: position }, { ...first, offset: '0000' }];
+  assert.deepEqual(deduplicateBatch(replay), batch);
+  const rows = replay.map(({ offset }) => ({ offset: BigInt(offset) }));
+  assert.deepEqual(deduplicateRecordsWithRows(replay, rows), { records: batch, rows: rows.slice(0, batch.length) });
+  rows[batch.length] = { offset: 1n };
+  assert.throws(() => deduplicateRecordsWithRows(replay, rows), /conflicting records/u);
+});
+
+test('Iceberg batch ranges coalesce runs without bridging gaps across partitions', () => {
+  const base = 9_007_199_254_740_993n;
+  const run = (partition, first, count) => Array.from({ length: count }, (_, i) =>
+    ({ partition, offset: base + BigInt(first + i) }));
+  assert.deepEqual(batchOffsetRanges([
+    ...run(1, 4, 3), ...run(0, 0, 128), ...run(1, 0, 2),
+    ...run(0, 127, 3), ...run(1, 7, 2), ...run(0, 131, 2),
+  ]), [
+    [0, String(base), String(base + 130n)],
+    [0, String(base + 131n), String(base + 133n)],
+    [1, String(base), String(base + 2n)],
+    [1, String(base + 4n), String(base + 9n)],
+  ]);
+});
+
 test('batch helpers reject malformed rows and detect record or row conflicts', () => {
   const first = record(0, '1', 'orders', { id: 1 });
   assert.deepEqual(deduplicateBatch([]), []);

@@ -339,9 +339,15 @@ class KafkaClientConsumerAdapter implements KafkaSinkConsumerLike {
         await this.drainSeeks();
         for (let start = 0; start < batches.length; start += concurrency) {
           const group = batches.slice(start, start + concurrency);
+          // The next group cannot arrive until these writes finish. Flush once
+          // every partition has buffered its records or returned without queuing.
+          const waiting = new Set(group.map(({ key }) => key));
           const settled = await Promise.allSettled(group.map(async ({ key, partitionRecords, fetchedOffset }) => {
             const isStale = () => generation !== this.currentGeneration || this.pendingSeekOffsets.has(key);
-            if (isStale()) return;
+            const ready = () => {
+              if (waiting.delete(key) && waiting.size === 0) void options.flush();
+            };
+            if (isStale()) return ready();
             const first = partitionRecords[0]!;
             const batch = kafkaBatch(partitionRecords, fetchedOffset);
             const payload: KafkaSinkBatchContext = {
@@ -350,8 +356,9 @@ class KafkaClientConsumerAdapter implements KafkaSinkConsumerLike {
               isStale,
               resolveThrough: () => {},
               heartbeat: async () => {},
+              onBuffered: ready,
             };
-            await options.eachBatch(payload);
+            await options.eachBatch(payload).finally(ready);
             if (isStale()) return;
             await this.emit(kafkaSinkConsumerEvents.batchProcessed, {
               topic: first.topic,

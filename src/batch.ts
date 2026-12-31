@@ -69,7 +69,7 @@ function deduplicateEntries<Value>(
   valueAt: (index: number) => Value,
   sameValue: (left: Value, right: Value) => boolean,
 ): { readonly records: KafkaRecord[]; readonly values: Value[] } {
-  const unique = new Map<string, number>();
+  const topics = new Map<string, Map<number, Map<bigint, number>>>();
   const uniqueRecords: KafkaRecord[] = [];
   const uniqueValues: Value[] = [];
   for (let index = 0; index < records.length; index += 1) {
@@ -77,8 +77,17 @@ function deduplicateEntries<Value>(
     const value = valueAt(index);
     offsetPartition(record.partition);
     const offset = offsetBigInt(record.offset);
-    const key = `${record.topic}\u0000${record.partition}\u0000${offset}`;
-    const previousIndex = unique.get(key);
+    let partitions = topics.get(record.topic);
+    if (!partitions) {
+      partitions = new Map();
+      topics.set(record.topic, partitions);
+    }
+    let offsets = partitions.get(record.partition);
+    if (!offsets) {
+      offsets = new Map();
+      partitions.set(record.partition, offsets);
+    }
+    const previousIndex = offsets.get(offset);
     if (previousIndex !== undefined && (
       !sameRecord(uniqueRecords[previousIndex]!, record) ||
       !sameValue(uniqueValues[previousIndex]!, value)
@@ -90,7 +99,7 @@ function deduplicateEntries<Value>(
       );
     }
     if (previousIndex === undefined) {
-      unique.set(key, uniqueRecords.length);
+      offsets.set(offset, uniqueRecords.length);
       uniqueRecords.push(record);
       uniqueValues.push(value);
     }

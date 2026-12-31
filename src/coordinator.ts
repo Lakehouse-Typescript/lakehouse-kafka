@@ -92,14 +92,11 @@ export interface PoisonBatchFailure {
   }[];
 }
 
-function recordPositionKey(record: KafkaRecord): string {
-  return `${record.topic}\u0000${record.partition}\u0000${offsetBigInt(record.offset)}`;
-}
-
 function uniqueMappingFailures(
   attempts: readonly SinkMappingAttempt[],
 ): PoisonBatchFailure['failures'] {
-  const grouped = new Map<string, {
+  // The pending batch already has exactly one record object per Kafka position.
+  const grouped = new Map<KafkaRecord, {
     record: KafkaRecord;
     sinks: string[];
     errors: unknown[];
@@ -107,15 +104,14 @@ function uniqueMappingFailures(
   for (const { sink, outcomes } of attempts) {
     for (const outcome of outcomes) {
       if (outcome.ok) continue;
-      const key = recordPositionKey(outcome.record);
-      const failure = grouped.get(key) ?? {
+      const failure = grouped.get(outcome.record) ?? {
         record: outcome.record,
         sinks: [],
         errors: [],
       };
       if (!failure.sinks.includes(sink)) failure.sinks.push(sink);
       failure.errors.push(outcome.error);
-      grouped.set(key, failure);
+      grouped.set(outcome.record, failure);
     }
   }
   return [...grouped.values()].map(({ record, sinks, errors }) => ({
@@ -570,11 +566,11 @@ export class KafkaLakehouseSink {
         this.failBatch(statuses);
       }
       skipped = true;
-      const poisonKeys = new Set(poisonRecords.map(recordPositionKey));
+      const poisoned = new Set(poisonRecords);
       for (const attempt of mappingAttempts) {
         rowsBySink.set(attempt.sink, attempt.outcomes.map((outcome, index) => {
           const record = pending[index]!;
-          return !outcome.ok || poisonKeys.has(recordPositionKey(record))
+          return !outcome.ok || poisoned.has(record)
             ? SKIPPED_ROW
             : outcome.row;
         }));
