@@ -153,6 +153,7 @@ test('Kafka Platform runner applies async assignment seeks before writing and pr
     consumerOptions: {
       groupProtocol: 'classic',
       groupId: 'caller-override',
+      fetchRetryTimeoutMs: 15_000,
       autoOffsetReset: 'latest',
       enableAutoCommit: true,
       autoCommitIntervalMs: 100,
@@ -163,6 +164,7 @@ test('Kafka Platform runner applies async assignment seeks before writing and pr
   await state.firstPollReturned.promise;
   assert.deepEqual(state.subscribedTopics, [source.topic]);
   assert.equal(state.nativeOptions.groupId, source.groupId);
+  assert.equal(state.nativeOptions.fetchRetryTimeoutMs, 15_000);
   assert.equal(state.nativeOptions.autoOffsetReset, 'earliest');
   assert.equal(state.nativeOptions.enableAutoCommit, false);
   assert.equal(Object.hasOwn(state.nativeOptions, 'autoCommitIntervalMs'), false);

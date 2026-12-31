@@ -319,6 +319,12 @@ match member rack IDs. The consumer also sends `rackId` in Fetch v11 and later
 and follows broker-preferred read replicas when the broker's rack-aware replica
 selector is enabled.
 
+With Kafka Platform versions that support fetch recovery, set
+`consumerOptions.fetchRetryTimeoutMs` to limit how long a poll retries a
+transient fetch error during a leader election. The default is 30 seconds.
+Use `0` to surface the first failure. Destination retries and offset commits
+are independent of this setting.
+
 `maxPollIntervalMs` defaults to five minutes and bounds the time between
 consumer polls during table writes. Increase it for batches that take longer;
 static members pause heartbeats at expiry and Kafka manages their session

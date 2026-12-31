@@ -51,6 +51,7 @@ export interface KafkaClientConsumerOptions {
   readonly maxPollIntervalMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly fetchMaxWaitMs?: number;
+  readonly fetchRetryTimeoutMs?: number;
   readonly fetchMinBytes?: number;
   readonly fetchMaxBytes?: number;
   readonly partitionFetchMaxBytes?: number;

@@ -10,6 +10,7 @@ void runKafkaClientSink(client, sink, {
   signal: new AbortController().signal,
   consumerOptions: {
     groupProtocol: 'classic',
+    fetchRetryTimeoutMs: 15_000,
     isolationLevel: 'read_committed',
   },
 });
