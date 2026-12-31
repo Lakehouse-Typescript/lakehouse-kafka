@@ -71,6 +71,27 @@ export function assertSinkCheckpointInitialized(
   }
 }
 
+// Custom adapters and cached checkpoints can come from untyped JavaScript.
+// Non-finite offsets can otherwise make every delivery appear to be a replay.
+export function assertCheckpointPositions(checkpoint: SinkCheckpoint, sink: string): void {
+  if (typeof checkpoint?.writerEpoch !== 'bigint' || checkpoint.writerEpoch < 0n) {
+    throw new KafkaLakehouseError('INVALID_CHECKPOINT', `Invalid writer epoch for sink ${sink}`);
+  }
+  const offsets = checkpoint.nextOffsets;
+  if (typeof offsets?.get !== 'function' || typeof offsets[Symbol.iterator] !== 'function') {
+    throw new KafkaLakehouseError('INVALID_CHECKPOINT', `Missing offset map for sink ${sink}`);
+  }
+  for (const [partition, next] of offsets) {
+    if (!Number.isSafeInteger(partition) || partition < 0 ||
+      typeof next !== 'bigint' || next < 0n) {
+      throw new KafkaLakehouseError(
+        'INVALID_CHECKPOINT',
+        `Invalid partition or next offset for sink ${sink}. Check the saved Kafka positions.`,
+      );
+    }
+  }
+}
+
 export function normalizeWriterEpoch(value: number | bigint): bigint {
   if (typeof value === 'number' && !Number.isSafeInteger(value)) {
     throw new KafkaLakehouseError(

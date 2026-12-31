@@ -26,6 +26,13 @@ flowchart TD
 Each table checkpoint stores the next Kafka offset to read for each partition.
 The consumer group offset advances after every selected table saves its rows.
 
+Custom adapters must return a non-negative `bigint` for `writerEpoch` and
+a `ReadonlyMap<number, bigint>` for `nextOffsets`. Partition numbers must be
+non-negative safe integers. Each next offset must be a non-negative `bigint`.
+The same rules apply to cached checkpoints and write acknowledgements.
+An invalid position stops delivery with `INVALID_CHECKPOINT` before the
+consumer can acknowledge the batch. Correct the checkpoint before resuming.
+
 | Table format | Where the checkpoint is saved |
 | --- | --- |
 | Iceberg | In the same table commit as the rows. |

@@ -42,7 +42,7 @@ export function offsetBigInt(value: string | number | bigint): bigint {
       (typeof value !== 'string' || !/^\d+$/u.test(value))) {
       throw new Error('expected a decimal integer');
     }
-    const offset = BigInt(value);
+    const offset = typeof value === 'bigint' ? value : BigInt(value);
     if (offset < 0n) {
       throw new Error('negative');
     }

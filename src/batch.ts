@@ -6,11 +6,16 @@ import type { KafkaRecord } from './types.js';
 
 /** Read offsets once for both replay filtering and mapping across all destinations. */
 export function prepareBatch(records: readonly KafkaRecord[], topic: string) {
-  const { records: unique, values: offsets, target } = deduplicateEntries(
+  const { records: unique, values: offsets, highest } = deduplicateEntries(
     records, (_, offset) => offset, () => true,
   );
   if (unique.some((record) => record.topic !== topic)) {
     throw new KafkaLakehouseError('INVALID_ARGUMENT', `A batch for ${topic} contains a record from another topic`);
+  }
+  // Convert the inclusive maxima to next offsets once per partition.
+  const target = new Map<number, bigint>();
+  for (const [partition, offset] of highest) {
+    target.set(partition, offset + 1n);
   }
   return { unique, offsets, target };
 }
@@ -95,10 +100,11 @@ function deduplicateEntries<Value>(
   records: readonly KafkaRecord[],
   valueAt: (index: number, offset: bigint) => Value,
   sameValue: (left: Value, right: Value) => boolean,
-): { readonly records: KafkaRecord[]; readonly values: Value[]; readonly target: Map<number, bigint> } {
-  const target = new Map<number, bigint>();
-  const uniqueRecords: KafkaRecord[] = [];
-  const uniqueValues: Value[] = [];
+): { readonly records: KafkaRecord[]; readonly values: Value[]; readonly highest: Map<number, bigint> } {
+  const highest = new Map<number, bigint>();
+  const uniqueRecords = new Array<KafkaRecord>(records.length);
+  const uniqueValues = new Array<Value>(records.length);
+  let count = 0;
   const topic = records[0]?.topic;
   let positions: PositionIndex | undefined;
   for (let index = 0; index < records.length; index += 1) {
@@ -107,12 +113,13 @@ function deduplicateEntries<Value>(
     offsetPartition(partition);
     const offset = offsetBigInt(record.offset);
     const value = valueAt(index, offset);
-    const next = target.get(partition) ?? 0n;
+    const previousOffset = highest.get(partition);
+    const increasing = previousOffset === undefined || offset > previousOffset;
     // Increasing offsets per partition prove uniqueness, even with gaps and
     // interleaved partitions. Build the full index only on the first exception.
-    if (!positions && (record.topic !== topic || offset < next)) {
+    if (!positions && (record.topic !== topic || !increasing)) {
       positions = new Map();
-      for (let i = 0; i < uniqueRecords.length; i++) {
+      for (let i = 0; i < count; i++) {
         const previous = uniqueRecords[i]!;
         partitionIndex(positions, previous).set(offsetBigInt(previous.offset), i);
       }
@@ -129,15 +136,18 @@ function deduplicateEntries<Value>(
         }
         continue;
       }
-      offsets.set(offset, uniqueRecords.length);
+      offsets.set(offset, count);
     }
-    if (offset >= next) {
-      target.set(partition, offset + 1n);
+    if (increasing) {
+      highest.set(partition, offset);
     }
-    uniqueRecords.push(record);
-    uniqueValues.push(value);
+    uniqueRecords[count] = record;
+    uniqueValues[count] = value;
+    count++;
   }
-  return { records: uniqueRecords, values: uniqueValues, target };
+  uniqueRecords.length = count;
+  uniqueValues.length = count;
+  return { records: uniqueRecords, values: uniqueValues, highest };
 }
 
 function sameRecord(left: KafkaRecord, right: KafkaRecord): boolean {

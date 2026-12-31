@@ -8,7 +8,7 @@ import { lowestNextOffset } from './offset-utils.js';
 import { checkTopicIdentity, resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { assertCheckpointProgress, isPickedOffset } from './iceberg-offset-ranges.js';
-import { writerEpochError } from './sink-utils.js';
+import { assertCheckpointPositions, writerEpochError } from './sink-utils.js';
 import { mustStopDelivery } from './write-outcome.js';
 import type {
   KafkaRecord,
@@ -146,6 +146,18 @@ function createSinkProgress(
     : { ...progress, state: 'pending' };
 }
 
+function coversTarget(
+  offsets: ReadonlyMap<number, bigint>,
+  target: ReadonlyMap<number, bigint>,
+): boolean {
+  for (const [partition, next] of target) {
+    if ((offsets.get(partition) ?? 0n) < next) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function safeOffsetsFor(
   target: ReadonlyMap<number, bigint>,
   checkpoints: readonly SinkCheckpoint[],
@@ -162,6 +174,7 @@ async function validateCheckpoint(
   sink: string,
   source: ResolvedKafkaSource,
 ): Promise<SinkCheckpoint> {
+  assertCheckpointPositions(checkpoint, sink);
   if (checkpoint.sink !== sink) {
     throw new KafkaLakehouseError(
       'CHECKPOINT_SINK_MISMATCH',
@@ -370,7 +383,7 @@ export class KafkaLakehouseSink {
       const result = await adapter.writeBatch(
         records, rowsBySink.get(adapter.name)!, this.writerEpoch, source, before.get(adapter.name),
       );
-      await validateCheckpoint(result.checkpoint, adapter.name, source);
+      await validateCheckpoint(result?.checkpoint, adapter.name, source);
       return result;
     }));
   }
@@ -387,8 +400,7 @@ export class KafkaLakehouseSink {
       const attempt = attempts[index]!;
       if (attempt.status === 'fulfilled') {
         const checkpoint = attempt.value.checkpoint;
-        const complete = [...target].every(([partition, next]) =>
-          (checkpoint.nextOffsets.get(partition) ?? 0n) >= next);
+        const complete = coversTarget(checkpoint.nextOffsets, target);
         const details: SinkProgressDetails = {
           insertedRows: attempt.value.insertedRows,
           ...(!complete && {
@@ -455,13 +467,20 @@ export class KafkaLakehouseSink {
 
     const before = new Map<string, SinkCheckpoint>();
     const refresh: SinkBinding[] = [];
+    const beforeFailures = new Map<string, unknown>();
     for (const binding of this.sinkList) {
       const name = binding.adapter.name;
       const cached = context?.checkpoints?.get(name);
       // New tables can have an empty checkpoint before the first topic identity is stored.
       // Only offsets for this incarnation can suppress mapping or confirm a replay.
       if (cached?.sink === name && (cached.topicIdentity === source.topicIdentity ||
-        (cached.topicIdentity === undefined && !cached.nextOffsets.size && !cached.pickedOffsets?.size))) {
+        (cached.topicIdentity === undefined && !cached.nextOffsets?.size && !cached.pickedOffsets?.size))) {
+        try {
+          assertCheckpointPositions(cached, name);
+        } catch (error) {
+          beforeFailures.set(name, error);
+          continue;
+        }
         before.set(name, cached);
         // A restore can lower the stored epoch. Keep an existing fence on this writer.
         if (cached.writerEpoch > this.writerEpoch) continue;
@@ -473,7 +492,6 @@ export class KafkaLakehouseSink {
       }
       refresh.push(binding);
     }
-    const beforeFailures = new Map<string, unknown>();
     if (refresh.length) {
       await Promise.all(refresh.map(async ({ adapter }) => {
         try {
@@ -504,22 +522,10 @@ export class KafkaLakehouseSink {
       this.failBatch(statuses);
     }
 
-    // Compact the two batch-local arrays together, preserving the delivery order.
+    // A replay is complete only if every sink covers the largest offset on
+    // every partition. Keep checkpoint refresh and writer fencing above this check.
     const durable = safeOffsetsFor(target, [...before.values()]);
-    let count = 0;
-    for (let i = 0; i < unique.length; i++) {
-      const record = unique[i]!;
-      const offset = offsets[i]!;
-      if (offset >= durable.get(record.partition)!) {
-        unique[count] = record;
-        offsets[count] = offset;
-        count++;
-      }
-    }
-    const pending = unique;
-    pending.length = count;
-    offsets.length = count;
-    if (pending.length === 0) {
+    if (coversTarget(durable, target)) {
       const statuses = new Map<string, SinkProgress>();
       for (const { adapter } of this.sinkList) {
         const checkpoint = before.get(adapter.name)!;
@@ -534,6 +540,23 @@ export class KafkaLakehouseSink {
       this.latestStatuses = statuses;
       return { source, statuses, targetOffsets: target, safeOffsets: durable };
     }
+
+    // Compact only mixed batches. Leave the leading pending records in place.
+    let count = 0;
+    for (let i = 0; i < unique.length; i++) {
+      const record = unique[i]!;
+      const offset = offsets[i]!;
+      if (offset >= durable.get(record.partition)!) {
+        if (count !== i) {
+          unique[count] = record;
+          offsets[count] = offset;
+        }
+        count++;
+      }
+    }
+    const pending = unique;
+    pending.length = count;
+    offsets.length = count;
 
     const mappingAttempts = await this.mapRecordsForSinks(pending, offsets, source, before);
     const mappingFailures = uniqueMappingFailures(mappingAttempts);
