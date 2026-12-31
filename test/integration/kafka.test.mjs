@@ -11,17 +11,13 @@ import {
 
 const brokers = process.env.KAFKA_BROKERS?.split(',').map((value) => value.trim()).filter(Boolean);
 
-async function waitForGroupOffsets(admin, groupId, topic, targets) {
+async function waitForKafka(read, timeoutMessage) {
   const deadline = Date.now() + 30_000;
   let lastRetriableError;
   while (Date.now() < deadline) {
     try {
-      const topics = await admin.fetchOffsets({ groupId, topics: [topic] });
-      const partitions = topics.find((entry) => entry.topic === topic)?.partitions ?? [];
-      if (partitions.length === targets.size && partitions.every(({ partition, offset }) =>
-        targets.has(partition) && offset !== '-1' && BigInt(offset) >= targets.get(partition))) {
-        return partitions;
-      }
+      const result = await read();
+      if (result) { return result; }
     } catch (error) {
       if (typeof error !== 'object' || error === null ||
         !('retriable' in error) || error.retriable !== true) {
@@ -31,10 +27,38 @@ async function waitForGroupOffsets(admin, groupId, topic, targets) {
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(
-    `Kafka group ${groupId} did not commit all offsets for ${topic}`,
-    { cause: lastRetriableError },
-  );
+  throw new Error(timeoutMessage, { cause: lastRetriableError });
+}
+
+// The broker may advertise leaders before it can accept both writes. An
+// idempotent producer keeps the successful partition intact on a partial retry.
+async function seedTopic(admin, producer, topic, targets) {
+  await waitForKafka(async () => {
+    const { topics } = await admin.fetchTopicMetadata({ topics: [topic] });
+    const partitions = topics.find(({ name }) => name === topic)?.partitions ?? [];
+    return partitions.length === targets.size && partitions.every(({ leader }) => leader >= 0);
+  }, `Kafka did not elect all partition leaders for ${topic}`);
+  await producer.send({
+    topic,
+    messages: Array.from({ length: 6 }, (_, index) => ({
+      partition: index % targets.size,
+      key: `key-${index}`,
+      value: JSON.stringify({ index }),
+    })),
+  });
+  const initial = await admin.fetchTopicOffsets(topic);
+  assert.deepEqual(new Map(initial.map(({ partition, high }) => [partition, BigInt(high)])), targets);
+}
+
+function waitForGroupOffsets(admin, groupId, topic, targets) {
+  return waitForKafka(async () => {
+    const topics = await admin.fetchOffsets({ groupId, topics: [topic] });
+    const partitions = topics.find((entry) => entry.topic === topic)?.partitions ?? [];
+    if (partitions.length === targets.size && partitions.every(({ partition, offset }) =>
+      targets.has(partition) && offset !== '-1' && BigInt(offset) >= targets.get(partition))) {
+      return partitions;
+    }
+  }, `Kafka group ${groupId} did not commit all offsets for ${topic}`);
 }
 
 function integrationSink(source, offsets, storedRows) {
@@ -84,7 +108,7 @@ test('KafkaJS runner writes records and commits matching lakehouse and group off
     brokers,
   });
   const admin = kafka.admin();
-  const producer = kafka.producer();
+  const producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 });
   const topic = `lakehouse_kafka_ts_${randomUUID().replaceAll('-', '')}`;
   const groupId = `lakehouse-kafka-${randomUUID()}`;
   const partitionCount = 2;
@@ -105,19 +129,11 @@ test('KafkaJS runner writes records and commits matching lakehouse and group off
   await producer.connect();
   try {
     topicCreated = await admin.createTopics({
-      waitForLeaders: true,
+      waitForLeaders: false,
       topics: [{ topic, numPartitions: partitionCount, replicationFactor: 1 }],
     });
     assert.equal(topicCreated, true);
-
-    await producer.send({
-      topic,
-      messages: Array.from({ length: 6 }, (_, index) => ({
-        partition: index % partitionCount,
-        key: `key-${index}`,
-        value: JSON.stringify({ index }),
-      })),
-    });
+    await seedTopic(admin, producer, topic, targetOffsets);
 
     const sink = integrationSink(source, offsets, storedRows);
 
@@ -156,7 +172,7 @@ test('Kafka Platform runner writes records and commits matching lakehouse and gr
   const kafka = new Kafka({ clientId, brokers });
   const client = new KafkaClient({ clientId, brokers });
   const admin = kafka.admin();
-  const producer = kafka.producer();
+  const producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 });
   const topic = `lakehouse_kafka_ts_${randomUUID().replaceAll('-', '')}`;
   const groupId = `lakehouse-kafka-${randomUUID()}`;
   const partitionCount = 2;
@@ -176,19 +192,11 @@ test('Kafka Platform runner writes records and commits matching lakehouse and gr
   await producer.connect();
   try {
     topicCreated = await admin.createTopics({
-      waitForLeaders: true,
+      waitForLeaders: false,
       topics: [{ topic, numPartitions: partitionCount, replicationFactor: 1 }],
     });
     assert.equal(topicCreated, true);
-
-    await producer.send({
-      topic,
-      messages: Array.from({ length: 6 }, (_, index) => ({
-        partition: index % partitionCount,
-        key: `key-${index}`,
-        value: JSON.stringify({ index }),
-      })),
-    });
+    await seedTopic(admin, producer, topic, targetOffsets);
 
     const sink = integrationSink(source, offsets, storedRows);
     controller = new AbortController();
