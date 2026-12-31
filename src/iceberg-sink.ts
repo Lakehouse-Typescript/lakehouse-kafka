@@ -1,7 +1,6 @@
 import { KafkaLakehouseError } from './errors.js';
 import {
   assertRecordsMatchTopic,
-  candidatesAfterCheckpoint,
   deduplicateCandidates,
   type DeduplicatedCandidate,
 } from './batch.js';
@@ -11,7 +10,7 @@ import {
   icebergHead,
   readIcebergCheckpoint,
 } from './iceberg-checkpoint.js';
-import { mergeNextOffsets, offsetBigInt, sortedOffsetObject } from './offset-utils.js';
+import { offsetBigInt, sortedOffsetObject } from './offset-utils.js';
 import {
   assertCheckpointProgress, batchOffsetRanges, isPickedOffset, reconcileOffsetRanges,
 } from './iceberg-offset-ranges.js';
@@ -265,16 +264,20 @@ export class IcebergSinkAdapter {
     const startOffsets = previous.nextOffsets;
     // The coordinator omits fully covered partitions from the write candidates.
     if (mappedFrom) assertCheckpointProgress(mappedFrom, previous);
-    const accepted = candidatesAfterCheckpoint(candidates, startOffsets);
-    const newCandidates = accepted.filter(({ record }) =>
-      !isPickedOffset(previous, record.partition, offsetBigInt(record.offset)));
-    if (newCandidates.length === 0) {
+    const acceptedRows: Record<string, unknown>[] = [];
+    const acceptedRecords: KafkaRecord[] = [];
+    const nextOffsets = new Map(startOffsets);
+    for (const { record, row } of candidates) {
+      const { partition } = record;
+      const offset = offsetBigInt(record.offset);
+      if (offset < (startOffsets.get(partition) ?? 0n) || isPickedOffset(previous, partition, offset)) continue;
+      if (offset >= (nextOffsets.get(partition) ?? 0n)) nextOffsets.set(partition, offset + 1n);
+      acceptedRecords.push(record);
+      if (row !== SKIPPED_ROW) acceptedRows.push(row);
+    }
+    if (acceptedRecords.length === 0) {
       return { checkpoint: previous, insertedRows: 0, commitId, changed: false };
     }
-    const nextOffsets = mergeNextOffsets(
-      startOffsets,
-      newCandidates.map(({ record }) => record),
-    );
     const pendingOffsets = reconcileOffsetRanges(nextOffsets, reset ? [] : persisted?.pendingOffsets ?? []);
     const nextCheckpoint: PersistedCheckpoint = {
       topicIdentity: resolved.topicIdentity,
@@ -283,12 +286,9 @@ export class IcebergSinkAdapter {
       commitId,
       ...(pendingOffsets.length > 0 && { pendingOffsets }),
     };
-    const acceptedRows = newCandidates
-      .filter(({ row }) => row !== SKIPPED_ROW)
-      .map(({ row }) => row as Record<string, unknown>);
     const summary = JSON.stringify({
       ...nextCheckpoint,
-      batchOffsets: batchOffsetRanges(newCandidates.map(({ record }) => record)),
+      batchOffsets: batchOffsetRanges(acceptedRecords),
     });
     const previousHead = icebergHead(transaction.table.metadata, this.branch);
     await transaction.append(

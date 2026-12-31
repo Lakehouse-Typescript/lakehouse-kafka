@@ -122,10 +122,12 @@ export function deterministicCommitId(
   for (const record of records) {
     const offset = offsetBigInt(record.offset);
     const range = ranges.get(record.partition);
-    ranges.set(record.partition, {
-      first: range && range.first < offset ? range.first : offset,
-      last: range && range.last > offset ? range.last : offset,
-    });
+    if (!range) {
+      ranges.set(record.partition, { first: offset, last: offset });
+    } else {
+      if (offset < range.first) range.first = offset;
+      if (offset > range.last) range.last = offset;
+    }
   }
   const suffix = [...ranges].sort(([left], [right]) => left - right)
     .map(([partition, range]) => `${partition}:${range.first}-${range.last}`)

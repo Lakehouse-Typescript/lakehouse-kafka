@@ -856,6 +856,75 @@ class MemoryIcebergCatalog {
 
 const tableIdentifier = { namespace: ['stream'], name: 'orders' };
 
+test('fan-out retains lower offsets within an unordered batch and advances through skipped rows', async () => {
+  const catalog = new MemoryIcebergCatalog();
+  const table = new MemoryDeltaTable();
+  const iceberg = new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput);
+  const delta = new DeltaSinkAdapter(table, sourceInput);
+  const base = 9_007_199_254_740_993n;
+  let calls = 0;
+  const mapRecord = ({ offset }) => {
+    calls++;
+    return BigInt(offset) === base + 5n ? undefined : { id: String(offset) };
+  };
+  const sink = new KafkaLakehouseSink(sourceInput, [iceberg, delta].map((adapter) => ({ adapter, mapRecord })));
+  const input = [
+    record(0, base + 5n), record(1, base), record(0, base + 3n), record(0, base + 1n),
+  ];
+  const replay = { ...input[2], offset: String(base + 3n) };
+  const first = await sink.processBatch([...input, replay]);
+  assert.equal(calls, 8);
+  assert.deepEqual(first.safeOffsets, new Map([[0, base + 6n], [1, base + 1n]]));
+  const rows = [3n, 1n].map((offset) => ({ id: String(base + offset) }));
+  assert.deepEqual(catalog.appendCalls[0].rows, [{ id: String(base) }, ...rows]);
+  assert.deepEqual(table.state.rows, [...rows, { id: String(base) }]);
+
+  const next = Object.freeze([
+    input[1], record(0, base + 8n), record(1, base + 2n), record(0, base + 10n),
+  ]);
+  const second = await sink.processBatch(next);
+  assert.equal(calls, 14);
+  assert.deepEqual(second.safeOffsets, new Map([[0, base + 11n], [1, base + 3n]]));
+  assert.deepEqual(catalog.appendCalls[1].rows, [8n, 2n, 10n].map((offset) => ({ id: String(base + offset) })));
+  assert.deepEqual(table.state.rows.slice(-3), [8n, 10n, 2n].map((offset) => ({ id: String(base + offset) })));
+  await assert.rejects(sink.processBatch([...input, { ...replay, value: 'conflict' }]), /conflicting records/u);
+  assert.equal(calls, 14);
+});
+
+test('fan-out orders async failures by input and quarantines shared failures at both sinks', async () => {
+  const catalog = new MemoryIcebergCatalog();
+  const table = new MemoryDeltaTable();
+  const failures = [];
+  const sink = new KafkaLakehouseSink(sourceInput, [
+    {
+      adapter: new IcebergSinkAdapter(catalog, tableIdentifier, sourceInput),
+      mapRecord({ offset }) {
+        if (offset === '0') return new Promise((_, reject) => setImmediate(() => reject(new Error('late'))));
+        if (offset === '1') throw new Error('early');
+        return Promise.resolve({ id: offset });
+      },
+    },
+    {
+      adapter: new DeltaSinkAdapter(table, sourceInput),
+      mapRecord({ offset }) {
+        if (offset === '1') return Promise.reject(new Error('shared'));
+        return { id: offset };
+      },
+    },
+  ], {
+    mappingConcurrency: 3,
+    onPoisonBatch(batch) {
+      failures.push(...batch.failures.map(({ record, errors }) => [record.offset, errors.map((e) => e.message)]));
+      return 'skip';
+    },
+  });
+  const result = await sink.processBatch(['0', '1', '2'].map((offset) => record(0, offset)));
+  assert.deepEqual(failures, [['0', ['late']], ['1', ['early', 'shared']]]);
+  assert.deepEqual(catalog.appendCalls[0].rows, [{ id: '2' }]);
+  assert.deepEqual(table.state.rows, [{ id: '2' }]);
+  assert.equal(result.safeOffsets.get(0), 3n);
+});
+
 test('Iceberg keeps writes and checkpoints on the configured table when its identifier is reused', async () => {
   const catalog = new MemoryIcebergCatalog();
   const identifier = structuredClone(tableIdentifier);

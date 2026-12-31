@@ -1,5 +1,5 @@
 import { KafkaLakehouseError } from './errors.js';
-import { assertRecordsMatchTopic, candidatesAfterCheckpoint, deduplicateCandidates } from './batch.js';
+import { assertRecordsMatchTopic, deduplicateCandidates } from './batch.js';
 import type { DeduplicatedCandidate } from './batch.js';
 import {
   deltaAppId,
@@ -9,7 +9,7 @@ import {
   parseDeltaAppId,
   resolveSource,
 } from './source-identity.js';
-import { assertWriterProgress, mergeNextOffsets, offsetPartition, type WriterProgress } from './offset-utils.js';
+import { assertWriterProgress, offsetBigInt, type WriterProgress } from './offset-utils.js';
 import type {
   CommitResult,
   DeltaTableLike,
@@ -205,7 +205,6 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       const candidates = deduplicateCandidates<Row>(records, inputRows);
       const byPartition = new Map<number, typeof candidates>();
       for (const candidate of candidates) {
-        offsetPartition(candidate.record.partition);
         const bucket = byPartition.get(candidate.record.partition) ?? [];
         bucket.push(candidate);
         byPartition.set(candidate.record.partition, bucket);
@@ -261,20 +260,16 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       // A cached checkpoint can cover partitions absent from this batch.
       if (mappedFrom) { assertWriterProgress(this.name, mappedFrom, checkpoint); }
       const previousOffset = checkpoint.nextOffsets.get(partition) ?? 0n;
-      const acceptedCandidates = candidatesAfterCheckpoint(
-        candidates,
-        new Map([[partition, previousOffset]]),
-      );
-      if (acceptedCandidates.length === 0) {
-        return 0;
+      const acceptedRows: Row[] = [];
+      let nextOffset = previousOffset;
+      for (const { record, row } of candidates) {
+        const offset = offsetBigInt(record.offset);
+        // Compare with the durable checkpoint, even for out-of-order batches.
+        if (offset < previousOffset) continue;
+        if (offset >= nextOffset) nextOffset = offset + 1n;
+        if (row !== SKIPPED_ROW) acceptedRows.push(row);
       }
-      const acceptedRows = acceptedCandidates
-        .filter(({ row }) => row !== SKIPPED_ROW)
-        .map(({ row }) => row as Row);
-      const nextOffset = mergeNextOffsets(
-        new Map([[partition, previousOffset]]),
-        acceptedCandidates.map(({ record }) => record),
-      ).get(partition) ?? previousOffset;
+      if (nextOffset === previousOffset) return 0;
       const appId = deltaAppId(source, writerEpoch, partition);
       try {
         const updated = await this.table.append(acceptedRows, {

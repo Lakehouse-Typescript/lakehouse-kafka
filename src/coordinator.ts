@@ -3,8 +3,8 @@ import { SinkFanoutError, unconfirmedProgress } from './error-definitions.js';
 export { SinkFanoutError } from './error-definitions.js';
 import { KafkaLakehouseError } from './errors.js';
 import { createBatchMapper } from './schema-registry.js';
-import { deduplicateBatch } from './batch.js';
-import { lowestNextOffset, mergeNextOffsets, offsetBigInt } from './offset-utils.js';
+import { prepareBatch } from './batch.js';
+import { lowestNextOffset } from './offset-utils.js';
 import { checkTopicIdentity, resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { assertCheckpointProgress, isPickedOffset } from './iceberg-offset-ranges.js';
@@ -35,21 +35,16 @@ interface SinkProgressDetails {
   readonly insertedRows?: number;
 }
 
-type MappingOutcome =
-  | { readonly ok: true; readonly row: unknown }
-  | { readonly ok: false; readonly record: KafkaRecord; readonly error: unknown };
-
-type SuccessfulMappingOutcome = Extract<MappingOutcome, { readonly ok: true }>;
-
-function isSuccessfulMappingOutcome(
-  outcome: MappingOutcome,
-): outcome is SuccessfulMappingOutcome {
-  return outcome.ok;
+interface MappingFailure {
+  readonly index: number;
+  readonly record: KafkaRecord;
+  readonly error: unknown;
 }
 
 interface SinkMappingAttempt {
   readonly sink: string;
-  readonly outcomes: readonly MappingOutcome[];
+  readonly rows: unknown[];
+  readonly failures: MappingFailure[];
 }
 
 type SinkWriteAttempt = PromiseSettledResult<
@@ -101,9 +96,8 @@ function uniqueMappingFailures(
     sinks: string[];
     errors: unknown[];
   }>();
-  for (const { sink, outcomes } of attempts) {
-    for (const outcome of outcomes) {
-      if (outcome.ok) continue;
+  for (const { sink, failures } of attempts) {
+    for (const outcome of failures) {
       const failure = grouped.get(outcome.record) ?? {
         record: outcome.record,
         sinks: [],
@@ -121,10 +115,6 @@ function uniqueMappingFailures(
     error: errors[0],
     errors,
   }));
-}
-
-function targetOffsets(records: readonly KafkaRecord[]): Map<number, bigint> {
-  return mergeNextOffsets(new Map<number, bigint>(), records);
 }
 
 function lag(
@@ -310,12 +300,15 @@ export class KafkaLakehouseSink {
 
   private async mapRecordsForSinks(
     records: readonly KafkaRecord[],
+    offsets: readonly bigint[],
     source: ResolvedKafkaSource,
     checkpoints: ReadonlyMap<string, SinkCheckpoint>,
   ): Promise<SinkMappingAttempt[]> {
     const attempts = this.sinkList.map(({ adapter }) => ({
       sink: adapter.name,
-      outcomes: new Array<MappingOutcome>(records.length),
+      rows: new Array<unknown>(records.length),
+      failures: [] as MappingFailure[],
+      checkpoint: checkpoints.get(adapter.name),
     }));
     const map = createBatchMapper();
     const total = records.length * this.sinkList.length;
@@ -325,26 +318,33 @@ export class KafkaLakehouseSink {
         const position = next++;
         const sinkIndex = position % this.sinkList.length;
         const recordIndex = Math.floor(position / this.sinkList.length);
-        const { adapter, mapRecord } = this.sinkList[sinkIndex]!;
+        const { mapRecord } = this.sinkList[sinkIndex]!;
         const record = records[recordIndex]!;
-        const checkpoint = checkpoints.get(adapter.name);
-        const offset = offsetBigInt(record.offset);
+        const { rows, failures, checkpoint } = attempts[sinkIndex]!;
+        const offset = offsets[recordIndex]!;
         if (checkpoint && (
           (checkpoint.nextOffsets.get(record.partition) ?? 0n) > offset ||
           isPickedOffset(checkpoint, record.partition, offset)
         )) {
-          attempts[sinkIndex]!.outcomes[recordIndex] = { ok: true, row: SKIPPED_ROW };
+          rows[recordIndex] = SKIPPED_ROW;
           continue;
         }
         try {
-          const row = await map(mapRecord, record, source);
-          attempts[sinkIndex]!.outcomes[recordIndex] = { ok: true, row: row === undefined ? SKIPPED_ROW : row };
+          const mapped = map(mapRecord, record, source);
+          // Keep synchronous projections off the promise queue. Await thenables
+          // as well as native promises, including those from other realms.
+          const row = mapped && typeof mapped === 'object' && 'then' in mapped ? await mapped : mapped;
+          rows[recordIndex] = row === undefined ? SKIPPED_ROW : row;
         } catch (error) {
-          attempts[sinkIndex]!.outcomes[recordIndex] = { ok: false, record, error };
+          failures.push({ index: recordIndex, record, error });
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(this.mappingConcurrency, total) }, mapNext));
+    const workers: Promise<void>[] = [];
+    while (next < total && workers.length < this.mappingConcurrency) workers.push(mapNext());
+    await Promise.all(workers);
+    // Async projections can finish in any order. Report failures in delivery order.
+    for (const { failures } of attempts) failures.sort((left, right) => left.index - right.index);
     return attempts;
   }
 
@@ -432,13 +432,7 @@ export class KafkaLakehouseSink {
     },
   ): Promise<FanoutResult> {
     const source = context?.source ?? await this.resolveSource();
-    const unique = deduplicateBatch(records);
-    if (unique.some((record) => record.topic !== source.topic)) {
-      throw new KafkaLakehouseError(
-        'INVALID_ARGUMENT',
-        `A batch for ${source.topic} contains a record from another topic`,
-      );
-    }
+    const { unique, offsets, target } = prepareBatch(records, source.topic);
     if (unique.length === 0) {
       const checkpoints = await this.checkpoints(source);
       const emptyTarget = new Map<number, bigint>();
@@ -455,7 +449,6 @@ export class KafkaLakehouseSink {
       };
     }
 
-    const target = targetOffsets(unique);
     const before = new Map<string, SinkCheckpoint>();
     const refresh: SinkBinding[] = [];
     for (const binding of this.sinkList) {
@@ -507,14 +500,21 @@ export class KafkaLakehouseSink {
       this.failBatch(statuses);
     }
 
-    const pending = unique.filter((record) =>
-      this.sinkList.some(({ adapter }) => {
-        const checkpoint = before.get(adapter.name);
-        return !checkpoint ||
-          (checkpoint.nextOffsets.get(record.partition) ?? 0n) <=
-            offsetBigInt(record.offset);
-      }),
-    );
+    // Compact the two batch-local arrays together, preserving the delivery order.
+    const durable = safeOffsetsFor(target, [...before.values()]);
+    let count = 0;
+    for (let i = 0; i < unique.length; i++) {
+      const record = unique[i]!;
+      const offset = offsets[i]!;
+      if (offset >= durable.get(record.partition)!) {
+        unique[count] = record;
+        offsets[count] = offset;
+        count++;
+      }
+    }
+    const pending = unique;
+    pending.length = count;
+    offsets.length = count;
     if (pending.length === 0) {
       const statuses = new Map<string, SinkProgress>();
       for (const { adapter } of this.sinkList) {
@@ -528,22 +528,18 @@ export class KafkaLakehouseSink {
         ));
       }
       this.latestStatuses = statuses;
-      const checkpoints = [...statuses.values()].map(({ checkpoint }) => checkpoint!);
-      const safeOffsets = safeOffsetsFor(target, checkpoints);
-      return { source, statuses, targetOffsets: target, safeOffsets };
+      return { source, statuses, targetOffsets: target, safeOffsets: durable };
     }
 
-    const mappingAttempts = await this.mapRecordsForSinks(pending, source, before);
+    const mappingAttempts = await this.mapRecordsForSinks(pending, offsets, source, before);
     const mappingFailures = uniqueMappingFailures(mappingAttempts);
     let skipped = false;
-    const rowsBySink = new Map<string, readonly unknown[]>();
 
     if (mappingFailures.length > 0) {
       // Grouping by record can hide a later checkpoint failure behind a bad row.
       const errorsBySink = new Map<string, unknown>();
-      for (const { sink, outcomes } of mappingAttempts) {
-        for (const outcome of outcomes) {
-          if (outcome.ok) continue;
+      for (const { sink, failures } of mappingAttempts) {
+        for (const outcome of failures) {
           if (!errorsBySink.has(sink) || mustStopDelivery(outcome.error)) {
             errorsBySink.set(sink, outcome.error);
           }
@@ -566,24 +562,17 @@ export class KafkaLakehouseSink {
         this.failBatch(statuses);
       }
       skipped = true;
-      const poisoned = new Set(poisonRecords);
-      for (const attempt of mappingAttempts) {
-        rowsBySink.set(attempt.sink, attempt.outcomes.map((outcome, index) => {
-          const record = pending[index]!;
-          return !outcome.ok || poisoned.has(record)
-            ? SKIPPED_ROW
-            : outcome.row;
-        }));
+      // A failure in any projection skips this position in every destination.
+      const skippedIndices = new Set<number>();
+      for (const { failures } of mappingAttempts) {
+        for (const { index } of failures) skippedIndices.add(index);
       }
-    } else {
-      for (const attempt of mappingAttempts) {
-        rowsBySink.set(
-          attempt.sink,
-          attempt.outcomes.filter(isSuccessfulMappingOutcome).map(({ row }) => row),
-        );
+      for (const { rows } of mappingAttempts) {
+        for (const index of skippedIndices) rows[index] = SKIPPED_ROW;
       }
     }
 
+    const rowsBySink = new Map(mappingAttempts.map(({ sink, rows }) => [sink, rows]));
     let attempts = await this.writeBatchToSinks(pending, rowsBySink, source, before);
     let statuses = await this.statusesFromWrites(attempts, target, before, source);
     let unconfirmed = unconfirmedProgress(statuses);

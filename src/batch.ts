@@ -4,6 +4,17 @@ import { offsetBigInt, offsetPartition } from './offset-utils.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import type { KafkaRecord } from './types.js';
 
+/** Read offsets once for both replay filtering and mapping across all destinations. */
+export function prepareBatch(records: readonly KafkaRecord[], topic: string) {
+  const { records: unique, values: offsets, target } = deduplicateEntries(
+    records, (_, offset) => offset, () => true,
+  );
+  if (unique.some((record) => record.topic !== topic)) {
+    throw new KafkaLakehouseError('INVALID_ARGUMENT', `A batch for ${topic} contains a record from another topic`);
+  }
+  return { unique, offsets, target };
+}
+
 /** Drops exact duplicate deliveries and rejects conflicting records at one offset. */
 export function deduplicateBatch(records: readonly KafkaRecord[]): KafkaRecord[] {
   return deduplicateEntries(records, () => undefined, () => true).records;
@@ -64,47 +75,67 @@ export function assertRecordsMatchTopic(records: readonly KafkaRecord[], topic: 
   }
 }
 
+type PositionIndex = Map<string, Map<number, Map<bigint, number>>>;
+
+function partitionIndex(topics: PositionIndex, record: KafkaRecord): Map<bigint, number> {
+  let partitions = topics.get(record.topic);
+  if (!partitions) {
+    partitions = new Map();
+    topics.set(record.topic, partitions);
+  }
+  let offsets = partitions.get(record.partition);
+  if (!offsets) {
+    offsets = new Map();
+    partitions.set(record.partition, offsets);
+  }
+  return offsets;
+}
+
 function deduplicateEntries<Value>(
   records: readonly KafkaRecord[],
-  valueAt: (index: number) => Value,
+  valueAt: (index: number, offset: bigint) => Value,
   sameValue: (left: Value, right: Value) => boolean,
-): { readonly records: KafkaRecord[]; readonly values: Value[] } {
-  const topics = new Map<string, Map<number, Map<bigint, number>>>();
+): { readonly records: KafkaRecord[]; readonly values: Value[]; readonly target: Map<number, bigint> } {
+  const target = new Map<number, bigint>();
   const uniqueRecords: KafkaRecord[] = [];
   const uniqueValues: Value[] = [];
+  const topic = records[0]?.topic;
+  let positions: PositionIndex | undefined;
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index]!;
-    const value = valueAt(index);
-    offsetPartition(record.partition);
+    const { partition } = record;
+    offsetPartition(partition);
     const offset = offsetBigInt(record.offset);
-    let partitions = topics.get(record.topic);
-    if (!partitions) {
-      partitions = new Map();
-      topics.set(record.topic, partitions);
+    const value = valueAt(index, offset);
+    const next = target.get(partition) ?? 0n;
+    // Increasing offsets per partition prove uniqueness, even with gaps and
+    // interleaved partitions. Build the full index only on the first exception.
+    if (!positions && (record.topic !== topic || offset < next)) {
+      positions = new Map();
+      for (let i = 0; i < uniqueRecords.length; i++) {
+        const previous = uniqueRecords[i]!;
+        partitionIndex(positions, previous).set(offsetBigInt(previous.offset), i);
+      }
     }
-    let offsets = partitions.get(record.partition);
-    if (!offsets) {
-      offsets = new Map();
-      partitions.set(record.partition, offsets);
-    }
-    const previousIndex = offsets.get(offset);
-    if (previousIndex !== undefined && (
-      !sameRecord(uniqueRecords[previousIndex]!, record) ||
-      !sameValue(uniqueValues[previousIndex]!, value)
-    )) {
-      throw new KafkaLakehouseError(
-        'INVALID_ARGUMENT',
-        `Kafka batch contains conflicting records at ${record.topic}/` +
-          `${record.partition}/${offset}`,
-      );
-    }
-    if (previousIndex === undefined) {
+    if (positions) {
+      const offsets = partitionIndex(positions, record);
+      const previousIndex = offsets.get(offset);
+      if (previousIndex !== undefined) {
+        if (!sameRecord(uniqueRecords[previousIndex]!, record) || !sameValue(uniqueValues[previousIndex]!, value)) {
+          throw new KafkaLakehouseError(
+            'INVALID_ARGUMENT',
+            `Kafka batch contains conflicting records at ${record.topic}/${partition}/${offset}`,
+          );
+        }
+        continue;
+      }
       offsets.set(offset, uniqueRecords.length);
-      uniqueRecords.push(record);
-      uniqueValues.push(value);
     }
+    if (offset >= next) target.set(partition, offset + 1n);
+    uniqueRecords.push(record);
+    uniqueValues.push(value);
   }
-  return { records: uniqueRecords, values: uniqueValues };
+  return { records: uniqueRecords, values: uniqueValues, target };
 }
 
 function sameRecord(left: KafkaRecord, right: KafkaRecord): boolean {
