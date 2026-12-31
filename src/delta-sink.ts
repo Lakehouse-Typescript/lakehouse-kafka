@@ -1,6 +1,5 @@
 import { KafkaLakehouseError } from './errors.js';
-import { assertRecordsMatchTopic, deduplicateCandidates } from './batch.js';
-import type { DeduplicatedCandidate } from './batch.js';
+import { assertRecordsMatchTopic, deduplicateRecordsWithRows } from './batch.js';
 import {
   deltaAppId,
   deltaIdentityPrefix,
@@ -9,7 +8,7 @@ import {
   parseDeltaAppId,
   resolveSource,
 } from './source-identity.js';
-import { assertWriterProgress, offsetBigInt, type WriterProgress } from './offset-utils.js';
+import { assertWriterProgress, type WriterProgress } from './offset-utils.js';
 import type {
   CommitResult,
   DeltaAppendOptions,
@@ -109,23 +108,29 @@ function checkpointFromVersionState(sink: string, state: VersionState): SinkChec
   };
 }
 
-type PartitionBatch<Row extends Record<string, unknown>> =
-  readonly [partition: number, candidates: readonly DeduplicatedCandidate<Row>[]];
+interface PartitionBatch<Row> {
+  highest: bigint;
+  readonly offsets: bigint[];
+  readonly rows: Row[];
+}
 
-function collectPending<Row extends Record<string, unknown>>(
-  candidates: readonly DeduplicatedCandidate<Row>[],
-  previousOffset: bigint,
-  rows: Row[],
-): bigint {
-  let highest = previousOffset - 1n;
-  for (const { record, row } of candidates) {
-    const offset = offsetBigInt(record.offset);
-    // Compare with durable progress, not the high watermark of an unordered batch.
-    if (offset < previousOffset) { continue; }
-    if (offset > highest) { highest = offset; }
-    if (row !== SKIPPED_ROW) { rows.push(row); }
-  }
-  return highest + 1n;
+// Capture positions during validation. The source records can be reused while
+// awaiting a table refresh or retrying a conflicting commit.
+function partitionRows<Row extends Record<string, unknown>>(records: readonly KafkaRecord[], rows: readonly unknown[]) {
+  const batches = new Map<number, PartitionBatch<Row>>();
+  deduplicateRecordsWithRows<Row>(records, rows, (partition, offset, row) => {
+    let batch = batches.get(partition);
+    if (!batch) {
+      batch = { highest: offset, offsets: [], rows: [] };
+      batches.set(partition, batch);
+    }
+    if (offset > batch.highest) { batch.highest = offset; }
+    if (row !== SKIPPED_ROW) {
+      batch.offsets.push(offset);
+      batch.rows.push(row);
+    }
+  });
+  return [...batches].sort(([left], [right]) => left - right);
 }
 
 /** Writes Delta transaction markers per partition for replay-safe recovery. */
@@ -222,14 +227,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     assertRecordsMatchTopic(records, resolved.topic);
     const epoch = normalizeWriterEpoch(writerEpoch);
     return this.withOperationLock(async () => {
-      const candidates = deduplicateCandidates<Row>(records, inputRows);
-      const byPartition = new Map<number, typeof candidates>();
-      for (const candidate of candidates) {
-        const bucket = byPartition.get(candidate.record.partition) ?? [];
-        bucket.push(candidate);
-        byPartition.set(candidate.record.partition, bucket);
-      }
-      const partitions = [...byPartition].sort(([left], [right]) => left - right);
+      const partitions = partitionRows<Row>(records, inputRows);
       let submittedRows = 0;
       if (!partitions.length) {
         this.table = this.checkedTable(await this.table.latest());
@@ -267,7 +265,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
 
   private async writePartitions(
     source: ResolvedKafkaSource,
-    partitions: readonly PartitionBatch<Row>[],
+    partitions: readonly (readonly [number, PartitionBatch<Row>])[],
     writerEpoch: bigint,
     mappedFrom: WriterProgress | undefined,
   ): Promise<number> {
@@ -286,10 +284,14 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       const acceptedRows: Row[] = [];
       const transactions: DeltaAppendOptions['transaction'][] = [];
       const expected = new Map(checkpoint.nextOffsets);
-      for (const [partition, candidates] of partitions) {
+      for (const [partition, { highest, offsets, rows }] of partitions) {
         const previous = checkpoint.nextOffsets.get(partition) ?? 0n;
-        const next = collectPending(candidates, previous, acceptedRows);
-        if (next === previous) { continue; }
+        if (highest < previous) { continue; }
+        // Only the durable checkpoint can filter out-of-order deliveries.
+        for (let i = 0; i < rows.length; i++) {
+          if (offsets[i]! >= previous) { acceptedRows.push(rows[i]!); }
+        }
+        const next = highest + 1n;
         expected.set(partition, next);
         transactions.push({ appId: deltaAppId(source, writerEpoch, partition), version: next });
       }

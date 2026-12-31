@@ -123,3 +123,37 @@ test('a refreshed handle cannot lose grouped writes and publish just the first m
   await assert.rejects(adapter.writeBatch([record(0, 0), record(1, 0)], [{}, {}]), { code: 'INVALID_CHECKPOINT' });
   assert.equal(older.commits.length, 0);
 });
+
+test('a Delta refresh cannot change validated offsets between mapping and commit', async () => {
+  const table = new GroupedTable();
+  const adapter = new DeltaSinkAdapter(table, source);
+  const first = record(0, '9007199254740993');
+  const second = record(1, 8n);
+  table.latest = async () => {
+    first.offset = '9007199254741993';
+    second.offset = 10n;
+    return table;
+  };
+  const result = await adapter.writeBatch([first, second], [{ id: 1 }, SKIPPED_ROW], 2n);
+  assert.deepEqual([...result.checkpoint.nextOffsets], [[0, 9007199254740994n], [1, 9n]]);
+  assert.deepEqual(table.commits[0].rows, [{ id: 1 }]);
+});
+
+test('ordered Delta batches read each position once even on retries and replays', async () => {
+  const table = new GroupedTable();
+  const adapter = new DeltaSinkAdapter(table, source, { conflictRetries: 1 });
+  let reads = 0;
+  const events = Array.from({ length: 5000 }, (_, index) => ({
+    ...record(index % 2, index), get offset() { reads++; return String(index); },
+  }));
+  const rows = events.map((_, id) => ({ id }));
+  const save = table.appendWithTransactions.bind(table);
+  table.appendWithTransactions = async () => {
+    table.appendWithTransactions = save;
+    throw Object.assign(new Error('competing commit'), { deltaCode: 'COMMIT_CONFLICT' });
+  };
+  assert.equal((await adapter.writeBatch(events, rows)).insertedRows, rows.length);
+  assert.equal(reads, events.length);
+  assert.equal((await adapter.writeBatch(events, rows)).insertedRows, 0);
+  assert.equal(reads, 2 * events.length);
+});

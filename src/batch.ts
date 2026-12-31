@@ -25,9 +25,12 @@ export function deduplicateBatch(records: readonly KafkaRecord[]): KafkaRecord[]
   return deduplicateEntries(records, () => undefined, () => true).records;
 }
 
+type OnUnique<Value> = (partition: number, offset: bigint, value: Value) => void;
+
 export function deduplicateRecordsWithRows<Row extends Record<string, unknown>>(
   records: readonly KafkaRecord[],
   rows: readonly unknown[],
+  onUnique?: OnUnique<Row | typeof SKIPPED_ROW>,
 ): { readonly records: KafkaRecord[]; readonly rows: (Row | typeof SKIPPED_ROW)[] } {
   if (records.length !== rows.length) {
     throw new KafkaLakehouseError(
@@ -45,7 +48,7 @@ export function deduplicateRecordsWithRows<Row extends Record<string, unknown>>(
       );
     }
     return row as Row | typeof SKIPPED_ROW;
-  }, isDeepStrictEqual);
+  }, isDeepStrictEqual, onUnique);
   return { records: entries.records, rows: entries.values };
 }
 
@@ -100,6 +103,7 @@ function deduplicateEntries<Value>(
   records: readonly KafkaRecord[],
   valueAt: (index: number, offset: bigint) => Value,
   sameValue: (left: Value, right: Value) => boolean,
+  onUnique?: OnUnique<Value>,
 ): { readonly records: KafkaRecord[]; readonly values: Value[]; readonly highest: Map<number, bigint> } {
   const highest = new Map<number, bigint>();
   const uniqueRecords = new Array<KafkaRecord>(records.length);
@@ -141,6 +145,7 @@ function deduplicateEntries<Value>(
     if (increasing) {
       highest.set(partition, offset);
     }
+    onUnique?.(partition, offset, value);
     uniqueRecords[count] = record;
     uniqueValues[count] = value;
     count++;
