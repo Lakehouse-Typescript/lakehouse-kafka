@@ -12,6 +12,7 @@ import {
 import { assertWriterProgress, offsetBigInt, type WriterProgress } from './offset-utils.js';
 import type {
   CommitResult,
+  DeltaAppendOptions,
   DeltaTableLike,
   KafkaRecord,
   ResolvedKafkaSource,
@@ -106,6 +107,25 @@ function checkpointFromVersionState(sink: string, state: VersionState): SinkChec
     writerEpoch: state.writerEpoch,
     initialized: state.initialized,
   };
+}
+
+type PartitionBatch<Row extends Record<string, unknown>> =
+  readonly [partition: number, candidates: readonly DeduplicatedCandidate<Row>[]];
+
+function collectPending<Row extends Record<string, unknown>>(
+  candidates: readonly DeduplicatedCandidate<Row>[],
+  previousOffset: bigint,
+  rows: Row[],
+): bigint {
+  let highest = previousOffset - 1n;
+  for (const { record, row } of candidates) {
+    const offset = offsetBigInt(record.offset);
+    // Compare with durable progress, not the high watermark of an unordered batch.
+    if (offset < previousOffset) { continue; }
+    if (offset > highest) { highest = offset; }
+    if (row !== SKIPPED_ROW) { rows.push(row); }
+  }
+  return highest + 1n;
 }
 
 /** Writes Delta transaction markers per partition for replay-safe recovery. */
@@ -209,21 +229,24 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         bucket.push(candidate);
         byPartition.set(candidate.record.partition, bucket);
       }
+      const partitions = [...byPartition].sort(([left], [right]) => left - right);
       let submittedRows = 0;
-      for (const [partition, partitionBatch] of [...byPartition].sort(([left], [right]) => left - right)) {
-        submittedRows += await this.writePartition(
-          resolved, partition, partitionBatch, epoch, mappedFrom,
-        );
-      }
-      if (byPartition.size === 0) {
+      if (!partitions.length) {
         this.table = this.checkedTable(await this.table.latest());
+      } else if (this.table.appendWithTransactions) {
+        submittedRows = await this.writePartitions(resolved, partitions, epoch, mappedFrom);
+      } else {
+        // Older tables can persist only one marker per append.
+        for (const partition of partitions) {
+          submittedRows += await this.writePartitions(resolved, [partition], epoch, mappedFrom);
+        }
       }
       const checkpoint = await this.checkpointFromCurrentTable(resolved);
       if (mappedFrom) { assertWriterProgress(this.name, mappedFrom, checkpoint); }
       return {
         checkpoint,
         insertedRows: submittedRows,
-        commitId: `${resolved.sourceId}|${resolved.topicIdentity}|${[...byPartition.keys()].sort((a, b) => a - b).join(',')}`,
+        commitId: `${resolved.sourceId}|${resolved.topicIdentity}|${partitions.map(([partition]) => partition).join(',')}`,
       };
     });
   }
@@ -242,10 +265,9 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     }
   }
 
-  private async writePartition(
+  private async writePartitions(
     source: ResolvedKafkaSource,
-    partition: number,
-    candidates: readonly DeduplicatedCandidate<Row>[],
+    partitions: readonly PartitionBatch<Row>[],
     writerEpoch: bigint,
     mappedFrom: WriterProgress | undefined,
   ): Promise<number> {
@@ -259,36 +281,39 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       }
       // A cached checkpoint can cover partitions absent from this batch.
       if (mappedFrom) { assertWriterProgress(this.name, mappedFrom, checkpoint); }
-      const previousOffset = checkpoint.nextOffsets.get(partition) ?? 0n;
+      // A competing writer can advance only part of the batch. Rebuild both
+      // the rows and the transaction list after every conflict refresh.
       const acceptedRows: Row[] = [];
-      let nextOffset = previousOffset;
-      for (const { record, row } of candidates) {
-        const offset = offsetBigInt(record.offset);
-        // Compare with the durable checkpoint, even for out-of-order batches.
-        if (offset < previousOffset) {
-          continue;
-        }
-        if (offset >= nextOffset) {
-          nextOffset = offset + 1n;
-        }
-        if (row !== SKIPPED_ROW) {
-          acceptedRows.push(row);
-        }
+      const transactions: DeltaAppendOptions['transaction'][] = [];
+      const expected = new Map(checkpoint.nextOffsets);
+      for (const [partition, candidates] of partitions) {
+        const previous = checkpoint.nextOffsets.get(partition) ?? 0n;
+        const next = collectPending(candidates, previous, acceptedRows);
+        if (next === previous) { continue; }
+        expected.set(partition, next);
+        transactions.push({ appId: deltaAppId(source, writerEpoch, partition), version: next });
       }
-      if (nextOffset === previousOffset) {
-        return 0;
-      }
-      const appId = deltaAppId(source, writerEpoch, partition);
+      if (!transactions.length) { return 0; }
       try {
-        const updated = await this.table.append(acceptedRows, {
-          transaction: { appId, version: nextOffset },
-          retries: 0,
-        });
+        let updated: DeltaTableLike<Row>;
+        if (transactions.length === 1) {
+          updated = await this.table.append(acceptedRows, { transaction: transactions[0]!, retries: 0 });
+        } else if (this.table.appendWithTransactions) {
+          updated = await this.table.appendWithTransactions(acceptedRows, transactions);
+        } else {
+          throw new KafkaLakehouseError(
+            'INVALID_CHECKPOINT',
+            'Refreshed Delta table no longer supports committing multiple transaction markers',
+          );
+        }
         this.table = this.checkedTable(updated);
-        // The next partition refresh or final checkpoint must include this append.
+        // Stable tables recheck every submitted marker on the next checkpoint.
+        // For handles without an ID, verify the grouped result immediately.
+        const progress = { nextOffsets: expected, writerEpoch };
         if (this.tableId !== undefined) {
-          const expected = new Map(checkpoint.nextOffsets).set(partition, nextOffset);
-          this.observed.set(deltaIdentityPrefix(source), { nextOffsets: expected, writerEpoch });
+          this.observed.set(deltaIdentityPrefix(source), progress);
+        } else if (transactions.length > 1) {
+          assertWriterProgress(this.name, progress, versionState(updated, source));
         }
         return acceptedRows.length;
       } catch (error) {
@@ -302,7 +327,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     }
     throw new KafkaLakehouseError(
       'COMMIT_CONFLICT',
-      `Delta commit for partition ${partition} did not succeed after ` +
+      `Delta batch commit did not succeed after ` +
         `${this.conflictRetries + 1} attempts`,
       { cause: lastConflict },
     );

@@ -167,6 +167,10 @@ export interface DeltaTableLike<Row extends Record<string, unknown> = Record<str
   latest(): Promise<DeltaTableLike<Row>>;
   transactionVersions(prefix: string): ReadonlyMap<string, bigint>;
   append(rows: readonly Row[], options: DeltaAppendOptions): Promise<DeltaTableLike<Row>>;
+  /** Commit all rows and markers atomically. Report conflicts without retrying stale rows. */
+  appendWithTransactions?(
+    rows: readonly Row[], transactions: readonly DeltaAppendOptions['transaction'][],
+  ): Promise<DeltaTableLike<Row>>;
 }
 
 export interface OffsetBounds {

@@ -38,6 +38,12 @@ consumer can acknowledge the batch. Correct the checkpoint before resuming.
 | Iceberg | In the same table commit as the rows. |
 | Delta Lake | In transaction markers saved in the table. |
 
+When the table supports `appendWithTransactions`, the Delta adapter saves
+all pending partitions in one table version. Each partition keeps its own
+transaction marker, including partitions with only skipped rows. On a
+conflict the adapter refreshes the table and writes only the remaining
+offsets. Older tables continue to commit one partition at a time.
+
 The Delta adapter checks the topic identity, writer epoch, partition and
 next offset before it confirms a batch. On `INVALID_CHECKPOINT`, compare
 the source's transaction markers with the last verified Kafka offsets.
