@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KafkaLakehouseSink, PaimonSinkAdapter } from '../dist/index.js';
+import { KafkaLakehouseSink, PaimonSinkAdapter, runKafkaJsSink } from '../dist/index.js';
+import { DeterministicTopic, FakeKafkaJsConsumer } from './support/fake-kafka.mjs';
 
 const source = { topic: 'orders', groupId: 'warehouse', topicIdentity: 'v1' };
 const record = (offset, partition = 0) => ({ topic: 'orders', partition, offset, value: null });
@@ -19,7 +20,11 @@ function fixture() {
       snapshot: history[snapshotId - 1],
       async refresh() { return handle(); },
       async latestProperty(name) {
-        if (lookupError) { throw lookupError; }
+        if (lookupError) {
+          const error = lookupError;
+          lookupError = undefined;
+          throw error;
+        }
         for (let id = snapshotId; id; id--) {
           const value = history[id - 1].properties[name];
           if (value !== undefined) { return { snapshotId: id, value }; }
@@ -41,7 +46,7 @@ function fixture() {
   return {
     create, handle, history, calls,
     before(fn) { beforeAppend = fn; },
-    fail(error) { lookupError = error; },
+    failNextLookup(error) { lookupError = error; },
     save(value) { history.push({ properties: { [key]: value } }); },
   };
 }
@@ -123,6 +128,10 @@ test('Paimon stops on an unconfirmed write, exhausted conflict, expired checkpoi
     db.before(() => response);
     await assert.rejects(write(), { code: 'SINK_COMMIT_FAILED' });
   }
+  for (const snapshotId of [undefined, NaN, 1.5, '1']) {
+    db.before((table, rows, { properties }) => ({ snapshotId, snapshot: { properties } }));
+    await assert.rejects(write(), { code: 'SINK_COMMIT_FAILED' });
+  }
   db.before(() => { throw conflict(); });
   await assert.rejects(write(), { code: 'COMMIT_CONFLICT' });
   for (const cause of [Object.assign(new Error(), { code: 'COMMIT_STATE_UNKNOWN' }), new DOMException('', 'AbortError')]) {
@@ -130,10 +139,70 @@ test('Paimon stops on an unconfirmed write, exhausted conflict, expired checkpoi
     db.before(() => { throw wrapped; });
     await assert.rejects(write(), error => error === wrapped);
   }
-  db.fail(new Error('offline'));
+  db.failNextLookup(new Error('offline'));
   await assert.rejects(write(), /offline/);
-  db.fail(Object.assign(new Error(), { code: 'NOT_FOUND' }));
+  db.failNextLookup(Object.assign(new Error(), { code: 'NOT_FOUND' }));
   await assert.rejects(write(), { code: 'CHECKPOINT_EXPIRED' });
+});
+
+for (const code of ['CHECKPOINT_EXPIRED', 'SINK_COMMIT_FAILED', 'ABORT_ERR']) {
+  test(`Paimon leaves the group offset in place on ${code} and replays every row`, async () => {
+    const db = fixture();
+    const topic = new DeterministicTopic(source.topic, source.topicIdentity, 1);
+    const records = topic.produce(3);
+    const consumer = new FakeKafkaJsConsumer(topic, records);
+    let decisions = 0;
+    let retries = 0;
+    function writer(injectFailure) {
+      return new KafkaLakehouseSink(source, [{
+        adapter: db.create(),
+        mapRecord({ offset }) {
+          if (injectFailure && offset === '0') {
+            if (code === 'CHECKPOINT_EXPIRED') {
+              db.failNextLookup({ code: 'NOT_FOUND' });
+            } else if (code === 'SINK_COMMIT_FAILED') {
+              db.before(table => table);
+            } else {
+              db.before(() => { throw Object.assign(new Error('cancelled'), { code }); });
+            }
+          }
+          return { id: BigInt(offset) };
+        },
+      }], { onPoisonBatch() { decisions++; return 'skip'; } });
+    }
+    await assert.rejects(runKafkaJsSink(consumer, writer(true), {
+      maxBatchWaitMs: 0,
+      destinationRetry: { maxRetries: 1, initialBackoffMs: 1, shouldRetry() { retries++; return true; } },
+    }), error => error.statuses.get('paimon').error.code === code);
+    assert.equal(decisions, 0);
+    assert.equal(retries, 0);
+    assert.deepEqual(consumer.resolved, []);
+    assert.deepEqual(consumer.commitCalls, []);
+    assert.deepEqual(db.history, []);
+
+    const restarted = new FakeKafkaJsConsumer(topic, records, consumer.groupOffsets);
+    await runKafkaJsSink(restarted, writer(false), { maxBatchWaitMs: 0 });
+    assert.deepEqual(restarted.groupOffsets, [3n]);
+    assert.deepEqual(db.history.flatMap(snapshot => snapshot.rows), [{ id: 0n }, { id: 1n }, { id: 2n }]);
+  });
+}
+
+test('Paimon only accepts a checkpoint from the history pinned by the refreshed table', async () => {
+  const db = fixture();
+  await db.create().writeBatch([record(0)], [{}]);
+  const value = db.history[0].properties[key];
+  for (const [snapshotId, property] of [
+    [NaN, undefined], [-1, undefined], [1, null], [1, { snapshotId: 1, value: null }],
+    [1, { value }], [1, { snapshotId: 0, value }], [1, { snapshotId: 2, value }],
+  ]) {
+    const table = {
+      ...db.handle(), snapshotId,
+      async refresh() { return this; },
+      async latestProperty() { return property; },
+    };
+    const adapter = new PaimonSinkAdapter(table, source, { initialization: 'allow-existing' });
+    await assert.rejects(adapter.checkpoint(), { code: 'INVALID_CHECKPOINT' });
+  }
 });
 
 test('Paimon validates source positions, initialization and retained generations', async () => {
@@ -153,6 +222,8 @@ test('Paimon validates source positions, initialization and retained generations
   const value = JSON.parse(encoded);
   db.save(JSON.stringify({ ...value, epoch: '8' }));
   await assert.rejects(existing.checkpoint(), { code: 'OFFSET_REGRESSION' });
+  await assert.rejects(db.create().writeBatch([record(2)], [{}], 10n, undefined, next.checkpoint),
+    { code: 'WRITER_FENCED' });
   db.history.length = 2;
   await assert.rejects(existing.checkpoint(), { code: 'OFFSET_REGRESSION' });
   await assert.rejects(db.create().writeBatch([record(2)], [{}], 10n, undefined, next.checkpoint),

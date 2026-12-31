@@ -9,7 +9,7 @@ import {
   parseDeltaAppId,
   resolveSource,
 } from './source-identity.js';
-import { assertOffsetProgress, mergeNextOffsets, offsetPartition } from './offset-utils.js';
+import { assertWriterProgress, mergeNextOffsets, offsetPartition, type WriterProgress } from './offset-utils.js';
 import type {
   CommitResult,
   DeltaTableLike,
@@ -115,7 +115,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
 
   private table: DeltaTableLike<Row>;
   private tableId: string | undefined;
-  private readonly observedOffsets = new Map<string, ReadonlyMap<number, bigint>>();
+  private readonly observed = new Map<string, WriterProgress>();
   private readonly conflictRetries: number;
   private readonly identityGuard = new TopicIdentityResetGuard();
   private operationQueue: Promise<void> = Promise.resolve();
@@ -165,21 +165,12 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
   private async checkpointFromCurrentTable(
     resolved: ResolvedKafkaSource,
   ): Promise<SinkCheckpoint> {
-    const { state, checkpoint, reset } = await this.currentCheckpointState(resolved);
-    return reset
-      ? topicResetCheckpoint(this.name, resolved.topicIdentity, state.writerEpoch)
-      : checkpoint;
-  }
-
-  private async currentCheckpointState(
-    resolved: ResolvedKafkaSource,
-  ): Promise<{ readonly state: VersionState; readonly checkpoint: SinkCheckpoint; readonly reset: boolean }> {
     this.assertTransactionMarkersRetained();
     const state = versionState(this.table, resolved);
     // Restoring an older copy can preserve the table ID while removing committed records.
     const stream = deltaIdentityPrefix(resolved);
-    const previous = this.observedOffsets.get(stream);
-    if (previous) assertOffsetProgress(this.name, previous, state.nextOffsets);
+    const previous = this.observed.get(stream);
+    if (previous) { assertWriterProgress(this.name, previous, state); }
     assertSinkCheckpointInitialized(
       state.initialized,
       this.hasTableHistory(),
@@ -193,9 +184,11 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       this.options.acceptTopicReset,
     );
     if (this.tableId !== undefined && !reset) {
-      this.observedOffsets.set(stream, new Map(state.nextOffsets));
+      this.observed.set(stream, { nextOffsets: new Map(state.nextOffsets), writerEpoch: state.writerEpoch });
     }
-    return { state, checkpoint, reset };
+    return reset
+      ? topicResetCheckpoint(this.name, resolved.topicIdentity, state.writerEpoch)
+      : checkpoint;
   }
 
   async writeBatch(
@@ -220,14 +213,14 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
       let submittedRows = 0;
       for (const [partition, partitionBatch] of [...byPartition].sort(([left], [right]) => left - right)) {
         submittedRows += await this.writePartition(
-          resolved, partition, partitionBatch, epoch, mappedFrom?.nextOffsets,
+          resolved, partition, partitionBatch, epoch, mappedFrom,
         );
       }
       if (byPartition.size === 0) {
         this.table = this.checkedTable(await this.table.latest());
       }
       const checkpoint = await this.checkpointFromCurrentTable(resolved);
-      if (mappedFrom) assertOffsetProgress(this.name, mappedFrom.nextOffsets, checkpoint.nextOffsets);
+      if (mappedFrom) { assertWriterProgress(this.name, mappedFrom, checkpoint); }
       return {
         checkpoint,
         insertedRows: submittedRows,
@@ -255,20 +248,19 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
     partition: number,
     candidates: readonly DeduplicatedCandidate<Row>[],
     writerEpoch: bigint,
-    mappedFrom: ReadonlyMap<number, bigint> | undefined,
+    mappedFrom: WriterProgress | undefined,
   ): Promise<number> {
     let lastConflict: unknown;
     for (let attempt = 0; attempt <= this.conflictRetries; attempt += 1) {
       this.table = this.checkedTable(await this.table.latest());
-      const { state, reset } = await this.currentCheckpointState(source);
-      const fenceError = writerEpochError(writerEpoch, state.writerEpoch);
+      const checkpoint = await this.checkpointFromCurrentTable(source);
+      const fenceError = writerEpochError(writerEpoch, checkpoint.writerEpoch);
       if (fenceError) {
         throw fenceError;
       }
-      const offsets = reset ? new Map<number, bigint>() : state.nextOffsets;
       // A cached checkpoint can cover partitions absent from this batch.
-      if (mappedFrom) assertOffsetProgress(this.name, mappedFrom, offsets);
-      const previousOffset = offsets.get(partition) ?? 0n;
+      if (mappedFrom) { assertWriterProgress(this.name, mappedFrom, checkpoint); }
+      const previousOffset = checkpoint.nextOffsets.get(partition) ?? 0n;
       const acceptedCandidates = candidatesAfterCheckpoint(
         candidates,
         new Map([[partition, previousOffset]]),
@@ -292,8 +284,8 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         this.table = this.checkedTable(updated);
         // The next partition refresh or final checkpoint must include this append.
         if (this.tableId !== undefined) {
-          const expected = new Map(state.nextOffsets).set(partition, nextOffset);
-          this.observedOffsets.set(deltaIdentityPrefix(source), expected);
+          const expected = new Map(checkpoint.nextOffsets).set(partition, nextOffset);
+          this.observed.set(deltaIdentityPrefix(source), { nextOffsets: expected, writerEpoch });
         }
         return acceptedRows.length;
       } catch (error) {

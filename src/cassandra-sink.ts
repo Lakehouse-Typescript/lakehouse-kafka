@@ -1,6 +1,6 @@
 import { assertRecordsMatchTopic, candidatesAfterCheckpoint, deduplicateCandidates } from './batch.js';
 import { KafkaLakehouseError } from './errors.js';
-import { assertOffsetProgress, offsetBigInt } from './offset-utils.js';
+import { assertOffsetProgress, assertWriterProgress, offsetBigInt } from './offset-utils.js';
 import { normalizeWriterEpoch, resolveSinkAdapterSettings, writerEpochError } from './sink-utils.js';
 import { encodeStreamCheckpoint, parseStreamCheckpoint } from './stream-checkpoint.js';
 import { SKIPPED_ROW } from './skipped-row.js';
@@ -96,7 +96,7 @@ export class CassandraSinkAdapter implements SinkAdapter {
     const { token, key, checkpoint } = this.read(resolved);
     const fenced = writerEpochError(epoch, checkpoint.writerEpoch);
     if (fenced) throw fenced;
-    if (mappedFrom) assertOffsetProgress(this.name, mappedFrom.nextOffsets, checkpoint.nextOffsets);
+    if (mappedFrom) { assertWriterProgress(this.name, mappedFrom, checkpoint); }
     const pending = candidatesAfterCheckpoint(candidates, checkpoint.nextOffsets);
     const commitId = deterministicCommitId(resolved, records);
     if (!pending.length) return { checkpoint, insertedRows: 0, commitId };

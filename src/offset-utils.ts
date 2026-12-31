@@ -1,6 +1,19 @@
 import { KafkaLakehouseError } from './errors.js';
 import type { SinkCheckpoint } from './types.js';
 
+export type WriterProgress = Pick<SinkCheckpoint, 'nextOffsets' | 'writerEpoch'>;
+
+/** A restore can keep every offset but remove the epoch that fenced an older writer. */
+export function assertWriterProgress(sink: string, previous: WriterProgress, current: WriterProgress): void {
+  assertOffsetProgress(sink, previous.nextOffsets, current.nextOffsets);
+  if (current.writerEpoch < previous.writerEpoch) {
+    throw new KafkaLakehouseError(
+      'WRITER_FENCED',
+      `Checkpoint for ${sink} moved back from writer epoch ${previous.writerEpoch} to ${current.writerEpoch}`,
+    );
+  }
+}
+
 export function assertOffsetProgress(
   sink: string,
   previous: ReadonlyMap<number, bigint>,

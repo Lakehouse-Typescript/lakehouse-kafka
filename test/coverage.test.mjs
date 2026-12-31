@@ -1596,6 +1596,41 @@ test('a same-ID Delta restore pauses the live stream until a fresh adapter repla
   assert.deepEqual(table.state.rows, [{ id: 0 }, { id: 1 }]);
 });
 
+test('a same-ID Delta restore cannot lower a live or cached writer epoch at unchanged offsets', async () => {
+  const source = await resolveSource(sourceInput);
+  const table = new MemoryDeltaTable({ metadata: { id: 'original' } });
+  const live = new DeltaSinkAdapter(table, sourceInput);
+  const { checkpoint } = await live.writeBatch([record()], [{ id: 0 }], 9n);
+  table.state.transactions = new Map([[deltaAppId(source, 3n, 0), 1n]]);
+  const fenced = { code: 'WRITER_FENCED' };
+  await assert.rejects(live.writeBatch([record(1)], [{}], 3n), fenced);
+  await assert.rejects(live.checkpoint(), fenced);
+
+  const fresh = new DeltaSinkAdapter(table, sourceInput);
+  const sink = new KafkaLakehouseSink(sourceInput, [{ adapter: fresh, mapRecord: () => ({}) }], 9n);
+  const checkpoints = new Map([[fresh.name, checkpoint]]);
+  await assert.rejects(sink.processBatch([record(1)], { checkpoints }),
+    error => error.statuses.get('delta').error.code === 'WRITER_FENCED');
+  assert.deepEqual(table.state.rows, [{ id: 0 }]);
+  assert.equal((await fresh.writeBatch([record(1)], [{ id: 1 }], 9n)).insertedRows, 1);
+});
+
+test('Delta verifies the submitted epoch before publishing another partition or confirming the batch', async () => {
+  const source = await resolveSource(sourceInput);
+  for (const records of [[record()], [record(), record(1)]]) {
+    const table = new MemoryDeltaTable({ metadata: { id: 'original' } });
+    let appends = 0;
+    table.append = async () => {
+      appends++;
+      table.state.transactions.set(deltaAppId(source, 3n, 0), 1n);
+      return table;
+    };
+    const adapter = new DeltaSinkAdapter(table, sourceInput);
+    await assert.rejects(adapter.writeBatch(records, records.map(() => ({})), 9n), { code: 'WRITER_FENCED' });
+    assert.equal(appends, 1);
+  }
+});
+
 test('a missing Delta append marker blocks the next partition and the final acknowledgement', async () => {
   for (const records of [[record()], [record(), record(1)]]) {
     const table = new MemoryDeltaTable({ metadata: { id: 'original' } });
@@ -3053,6 +3088,9 @@ test('managed consumers stop before KafkaJS can retry a batch that needs checkpo
     new AggregateError([new Error('timeout'), new KafkaLakehouseError('TOPIC_RECREATED', 'new topic')]),
     new Error('refresh failed', { cause: { code: 'OFFSET_REGRESSION' } }),
     new Error('wrong destination', { cause: { code: 'CHECKPOINT_SINK_MISMATCH' } }),
+    new Error('history unavailable', { cause: { code: 'CHECKPOINT_EXPIRED' } }),
+    new Error('lost acknowledgement', { cause: { code: 'SINK_COMMIT_FAILED' } }),
+    new DOMException('cancelled', 'AbortError'),
   ]) {
     const consumer = new RunnerConsumer();
     const failure = new SinkFanoutError(new Map([['sink', {

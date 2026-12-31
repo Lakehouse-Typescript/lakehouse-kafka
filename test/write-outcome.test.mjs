@@ -32,6 +32,24 @@ test('typed conflicts and untyped HTTP conflicts remain distinct', () => {
   assert.equal(isCommitConflict({ status: 409, cause: { name: 'AbortError' } }), false);
 });
 
+test('checkpoint failures and cancellation override transient responses, even inside a fanout', () => {
+  const custom = resolveDestinationRetry({ shouldRetry: () => true });
+  for (const code of [
+    'CHECKPOINT_EXPIRED', 'UNINITIALIZED_TABLE', 'DELTA_TRANSACTION_RETENTION',
+    'OFFSET_RETENTION_GAP', 'BROKER_OFFSET_AHEAD', 'BROKER_OFFSET_BEHIND', 'SINK_COMMIT_FAILED', 'ABORT_ERR',
+  ]) {
+    const cause = new AggregateError([{ code: 'ETIMEDOUT' }, { code }]);
+    const error = { status: 503, cause };
+    const fanout = new SinkFanoutError(new Map([
+      ['audit', { confirmed: true }],
+      ['latest', { confirmed: false, error }],
+    ]));
+    assert.equal(isCommitConflict({ status: 409, cause: fanout }), false, code);
+    assert.equal(isRetryableDestinationError(fanout), false, code);
+    assert.equal(custom.shouldRetry(fanout), false, code);
+  }
+});
+
 test('uncertain outcomes in aggregate and fanout errors prevent custom retries', () => {
   const unknown = { icebergCode: 'FILE_WRITE_STATE_UNKNOWN' };
   const aggregate = new AggregateError([{ code: 'ECONNRESET' }, unknown]);
@@ -170,7 +188,9 @@ test('a checkpoint error during mapping takes priority over other rows and desti
 });
 
 test('a failed verification read can stop both quarantine and conflict retries', async () => {
-  for (const code of ['OFFSET_REGRESSION', 'COMMIT_STATE_UNKNOWN', 'FILE_WRITE_STATE_UNKNOWN']) {
+  for (const code of [
+    'OFFSET_REGRESSION', 'COMMIT_STATE_UNKNOWN', 'FILE_WRITE_STATE_UNKNOWN', 'CHECKPOINT_EXPIRED', 'ABORT_ERR',
+  ]) {
     let writes = 0;
     let decisions = 0;
     const checkpoint = { sink: 'orders', nextOffsets: new Map(), writerEpoch: 0n, initialized: true };

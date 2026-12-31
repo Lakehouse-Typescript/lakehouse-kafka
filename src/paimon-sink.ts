@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { assertRecordsMatchTopic, candidatesAfterCheckpoint, deduplicateCandidates } from './batch.js';
 import { KafkaLakehouseError } from './errors.js';
-import { assertOffsetProgress, offsetBigInt } from './offset-utils.js';
+import { assertOffsetProgress, assertWriterProgress, offsetBigInt } from './offset-utils.js';
 import {
   assertSinkCheckpointInitialized, normalizeWriterEpoch, resolveSinkAdapterSettings,
   waitForConflictRetry, writerEpochError,
@@ -10,7 +10,7 @@ import { SKIPPED_ROW } from './skipped-row.js';
 import { deterministicCommitId, encodeSegment, resolveSource } from './source-identity.js';
 import { encodeStreamCheckpoint, parseStreamCheckpoint } from './stream-checkpoint.js';
 import type { CommitResult, KafkaRecord, KafkaSource, ResolvedKafkaSource, SinkAdapter, SinkCheckpoint } from './types.js';
-import { errorProperty, hasAbortCause, requiresCheckpointReview } from './write-outcome.js';
+import { errorProperty, mustStopDelivery } from './write-outcome.js';
 
 /** Structural subset of a paimon-typescript Table. Handles pin an immutable snapshot. */
 export interface PaimonTableLike {
@@ -74,6 +74,9 @@ export class PaimonSinkAdapter implements SinkAdapter {
 
   private async read(source: ResolvedKafkaSource) {
     const table = await this.table.refresh();
+    if (!Number.isSafeInteger(table?.snapshotId) || table.snapshotId < 0) {
+      throw new KafkaLakehouseError('INVALID_CHECKPOINT', 'Invalid Paimon snapshot ID');
+    }
     const key = 'lakehouse-kafka.v1.' + encodeSegment(source.sourceId);
     const saved = await table.latestProperty(key).catch((error: unknown) => {
       if (errorProperty(error, 'code') === 'NOT_FOUND') {
@@ -81,6 +84,10 @@ export class PaimonSinkAdapter implements SinkAdapter {
       }
       throw error;
     });
+    if (saved !== undefined && (!Number.isSafeInteger(saved?.snapshotId) ||
+      saved.snapshotId < 1 || saved.snapshotId > table.snapshotId || typeof saved.value !== 'string')) {
+      throw new KafkaLakehouseError('INVALID_CHECKPOINT', 'Invalid Paimon checkpoint property');
+    }
     const { streamId, ...checkpoint } = parseStreamCheckpoint('Paimon', this.name, source, saved?.value ?? null);
     this.observe(checkpoint, streamId);
     assertSinkCheckpointInitialized(checkpoint.initialized, table.snapshotId > 0, this.initialization,
@@ -110,7 +117,7 @@ export class PaimonSinkAdapter implements SinkAdapter {
       const { table, key, checkpoint } = await this.read(resolved);
       const fenced = writerEpochError(epoch, checkpoint.writerEpoch);
       if (fenced) { throw fenced; }
-      if (mappedFrom) { assertOffsetProgress(this.name, mappedFrom.nextOffsets, checkpoint.nextOffsets); }
+      if (mappedFrom) { assertWriterProgress(this.name, mappedFrom, checkpoint); }
       const pending = candidatesAfterCheckpoint(candidates, checkpoint.nextOffsets);
       if (!pending.length) { return { checkpoint, insertedRows: 0, commitId }; }
       const offsets = new Map(checkpoint.nextOffsets);
@@ -129,14 +136,15 @@ export class PaimonSinkAdapter implements SinkAdapter {
       try {
         next = await table.append(writes, { properties: { [key]: encoded }, commitEmpty: true });
       } catch (error) {
-        if (errorProperty(error, 'code') !== 'CONFLICT' || requiresCheckpointReview(error) || hasAbortCause(error)) { throw error; }
+        if (errorProperty(error, 'code') !== 'CONFLICT' || mustStopDelivery(error)) { throw error; }
         if (attempt >= this.retries) {
           throw new KafkaLakehouseError('COMMIT_CONFLICT', 'Concurrent Paimon snapshot publication', { cause: error });
         }
         await waitForConflictRetry(attempt);
         continue;
       }
-      if (next.snapshotId <= table.snapshotId || next.snapshot?.properties?.[key] !== encoded) {
+      if (!Number.isSafeInteger(next?.snapshotId) || next.snapshotId <= table.snapshotId ||
+        next.snapshot?.properties?.[key] !== encoded) {
         throw new KafkaLakehouseError('SINK_COMMIT_FAILED', 'Paimon did not confirm the submitted checkpoint');
       }
       const published = {

@@ -89,6 +89,8 @@ test('Cassandra rejects conflicting, stale and regressed checkpoints', async () 
   await assert.rejects(other.checkpoint(), { code: 'TOPIC_RECREATED' });
   session.value = JSON.stringify({ ...JSON.parse(session.value), epoch: '6' });
   await assert.rejects(sink.checkpoint(), { code: 'OFFSET_REGRESSION' });
+  await assert.rejects(create(session).writeBatch([record(1)], [{ id: 2 }], 7, undefined, checkpoint),
+    { code: 'WRITER_FENCED' });
   session.value = null;
   await assert.rejects(create(session).writeBatch([], [], 7, undefined, checkpoint), { code: 'OFFSET_REGRESSION' });
   session.tableId = 't2';

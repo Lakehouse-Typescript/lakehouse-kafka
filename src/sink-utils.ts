@@ -1,6 +1,6 @@
 import { checkTopicIdentity } from './source-identity.js';
 import { KafkaLakehouseError } from './errors.js';
-import { errorProperty, hasAbortCause, requiresCheckpointReview } from './write-outcome.js';
+import { errorProperty, mustStopDelivery } from './write-outcome.js';
 import type {
   SinkCheckpoint,
   SourceCheckpointOptions,
@@ -100,7 +100,7 @@ export function writerEpochError(
 
 export function isCommitConflict(error: unknown): boolean {
   if (typeof error !== 'object' || error === null ||
-    requiresCheckpointReview(error) || hasAbortCause(error)) {
+    mustStopDelivery(error)) {
     return false;
   }
   const codes = ['code', 'deltaCode', 'icebergCode', 'sqlCode']

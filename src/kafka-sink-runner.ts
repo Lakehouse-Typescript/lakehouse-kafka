@@ -11,7 +11,7 @@ import { SinkFanoutError, type KafkaLakehouseSink, type FanoutResult } from './c
 import { createBatchBuffer } from './kafka-batch-buffer.js';
 import { createKafkaOffsetCommitter } from './kafka-offset-committer.js';
 import { KafkaPartitionProgress } from './kafka-partition-progress.js';
-import { requiresCheckpointReview } from './write-outcome.js';
+import { mustStopDelivery } from './write-outcome.js';
 import {
   indexBounds,
   minimumCheckpoint,
@@ -304,28 +304,14 @@ async function reportError(
   }
 }
 
-const FATAL_RUNNER_ERROR_CODES = new Set([
-  'BROKER_OFFSET_AHEAD',
-  'BROKER_OFFSET_BEHIND',
-  'CHECKPOINT_EXPIRED',
-  'DELTA_TRANSACTION_RETENTION',
-  'INVALID_ARGUMENT',
-  'INVALID_CHECKPOINT',
-  'OFFSET_REGRESSION',
-  'OFFSET_RETENTION_GAP',
-  'TOPIC_RECREATED',
-  'UNINITIALIZED_TABLE',
-  'WRITER_FENCED',
-]);
-
 function isFatalRunnerError(error: unknown): boolean {
   // Managed clients can retry errors thrown back to their fetch loop.
-  if (requiresCheckpointReview(error)) return true;
+  if (mustStopDelivery(error)) { return true; }
   if (error instanceof SinkFanoutError) {
     return [...error.statuses.values()].some(({ error: sinkError }) =>
       isFatalRunnerError(sinkError));
   }
-  return error instanceof KafkaLakehouseError && FATAL_RUNNER_ERROR_CODES.has(error.code);
+  return error instanceof KafkaLakehouseError && error.code === 'INVALID_ARGUMENT';
 }
 
 function groupAssignment(event: unknown, topic: string): number[] {

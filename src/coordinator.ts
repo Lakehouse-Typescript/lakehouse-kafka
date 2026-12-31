@@ -9,7 +9,7 @@ import { checkTopicIdentity, resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { assertCheckpointProgress, isPickedOffset } from './iceberg-offset-ranges.js';
 import { writerEpochError } from './sink-utils.js';
-import { requiresCheckpointReview } from './write-outcome.js';
+import { mustStopDelivery } from './write-outcome.js';
 import type {
   KafkaRecord,
   KafkaSource,
@@ -412,7 +412,7 @@ export class KafkaLakehouseSink {
           checkpoint = await readCheckpoint(adapter, source);
         } catch (cause) {
           // Keep the last known durable checkpoint when this refresh is unavailable.
-          if (requiresCheckpointReview(cause) && !requiresCheckpointReview(attempt.reason)) {
+          if (mustStopDelivery(cause) && !mustStopDelivery(attempt.reason)) {
             error = new AggregateError([attempt.reason, cause], 'Checkpoint verification failed after a write error');
           }
         }
@@ -548,7 +548,7 @@ export class KafkaLakehouseSink {
       for (const { sink, outcomes } of mappingAttempts) {
         for (const outcome of outcomes) {
           if (outcome.ok) continue;
-          if (!errorsBySink.has(sink) || requiresCheckpointReview(outcome.error)) {
+          if (!errorsBySink.has(sink) || mustStopDelivery(outcome.error)) {
             errorsBySink.set(sink, outcome.error);
           }
         }
@@ -557,7 +557,7 @@ export class KafkaLakehouseSink {
       const statuses = this.failureStatusesFor(target, before, (sink) => ({
         error: errorsBySink.get(sink) ?? fallbackError,
       }));
-      if ([...errorsBySink.values()].some(requiresCheckpointReview)) this.failBatch(statuses);
+      if ([...errorsBySink.values()].some(mustStopDelivery)) this.failBatch(statuses);
       this.latestStatuses = statuses;
       const poisonRecords = mappingFailures.map(({ record }) => record!);
       const decision = await this.decidePoisonBatch(
@@ -594,7 +594,7 @@ export class KafkaLakehouseSink {
     // An adapter may return a valid but incomplete acknowledgement. Preserve
     // its configured batch policy while stopping on rejected checkpoint reads.
     if (attempts.some((attempt, index) => attempt.status === 'rejected' &&
-      requiresCheckpointReview(statuses.get(this.sinkList[index]!.adapter.name)!.error))) {
+      mustStopDelivery(statuses.get(this.sinkList[index]!.adapter.name)!.error))) {
       this.failBatch(statuses);
     }
     // A transaction failure does not identify a bad record. Never turn a

@@ -127,11 +127,17 @@ already confirmed by each destination. After the final heartbeat, the runner
 checks ownership again before advancing group offsets. A new assignment
 loads fresh checkpoints, even when the same consumer keeps a partition.
 
-Unknown commit and file-write results go to error handling, including when a
-custom `shouldRetry` function is set. Check the durable table checkpoint and
-storage state before restarting. A new run uses the checkpoint to resume.
-The poison-batch callback handles mapping failures and writes with known
-outcomes.
+The runner stops on cancellation, missing checkpoint history, an unsafe
+retention setting or an unconfirmed table commit. These failures bypass
+`onPoisonBatch` and custom `shouldRetry` callbacks. The Kafka group keeps its
+previous offset. Check each table's durable checkpoint before restarting.
+If a table saved the rows before the response was lost, replay skips those rows.
+
+Use `onPoisonBatch` for bad records and write failures with a known outcome.
+Custom adapters should return a specific transient error for a retryable
+failure. Reserve `SINK_COMMIT_FAILED` for a commit the adapter cannot confirm.
+For a `SinkFanoutError`, the runner checks the failures of the individual
+destinations.
 
 Use `getSinkErrorCode` from `lakehouse-kafka/errors` to read a typed sink
 code across package boundaries.
@@ -228,10 +234,11 @@ covers them. If a restored table loses any of that progress, the live adapter
 raises `OFFSET_REGRESSION`. This check covers every partition, even when the
 next batch touches only one of them.
 If a newer writer takes over during mapping, the older writer stops with
-`WRITER_FENCED` before quarantine or retry. A live Iceberg adapter also
-keeps this fence when a restored checkpoint has an earlier writer epoch
-at the same offsets. Verify the active deployment and continue with its
-current epoch.
+`WRITER_FENCED` before quarantine or retry. A live Iceberg adapter or a Delta
+adapter with a table ID also rejects a restored checkpoint with a lower
+writer epoch, even if all offsets match. Iceberg, Delta, Cassandra and Paimon
+check the writer epoch used during mapping before writing. Verify the active
+deployment and continue with its current epoch.
 
 Custom adapters should set `checkpoint.sink` to their registered name on reads
 and writes. A different name raises `CHECKPOINT_SINK_MISMATCH`. Adapters that

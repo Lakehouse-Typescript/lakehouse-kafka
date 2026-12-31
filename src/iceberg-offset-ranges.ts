@@ -1,5 +1,5 @@
 import { KafkaLakehouseError } from './errors.js';
-import { assertOffsetProgress, offsetBigInt } from './offset-utils.js';
+import { assertWriterProgress, offsetBigInt } from './offset-utils.js';
 import type { KafkaRecord, OffsetRange, SinkCheckpoint } from './types.js';
 
 export type StoredOffsetRange = readonly [number, string, string];
@@ -117,13 +117,7 @@ export function isPickedOffset(checkpoint: SinkCheckpoint, partition: number, of
 
 /** A published range can join the contiguous prefix or a larger merged range. */
 export function assertCheckpointProgress(previous: SinkCheckpoint, current: SinkCheckpoint): void {
-  assertOffsetProgress(previous.sink, previous.nextOffsets, current.nextOffsets);
-  if (current.writerEpoch < previous.writerEpoch) {
-    throw new KafkaLakehouseError(
-      'WRITER_FENCED',
-      `Checkpoint for ${previous.sink} moved back from writer epoch ${previous.writerEpoch} to ${current.writerEpoch}`,
-    );
-  }
+  assertWriterProgress(previous.sink, previous, current);
   if (!previous.pickedOffsets) return;
   for (const [partition, ranges] of previous.pickedOffsets) {
     const next = current.nextOffsets.get(partition) ?? 0n;

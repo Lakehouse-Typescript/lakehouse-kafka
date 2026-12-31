@@ -1,6 +1,5 @@
 import { KafkaLakehouseError } from './errors.js';
-import { SinkFanoutError } from './coordinator.js';
-import { errorProperty as property, hasAbortCause, requiresCheckpointReview } from './write-outcome.js';
+import { errorProperty as property, fanoutStatuses, mustStopDelivery } from './write-outcome.js';
 
 export interface DestinationRetryOptions {
   /** Retries after the first attempt. Omit to retry transient failures until the runner stops. */
@@ -89,43 +88,6 @@ function httpStatus(value: unknown): number | undefined {
   return undefined;
 }
 
-function fanoutStatuses(error: unknown): ReadonlyMap<unknown, unknown> | undefined {
-  if (error instanceof SinkFanoutError) return error.statuses;
-  if (property(error, 'name') !== 'SinkFanoutError') return;
-  const statuses = property(error, 'statuses');
-  return statuses instanceof Map ? statuses : undefined;
-}
-
-function hasNonRetryableCondition(error: unknown, seen = new Set<object>()): boolean {
-  if ((typeof error !== 'object' && typeof error !== 'function') || error === null || seen.has(error)) {
-    return false;
-  }
-  seen.add(error);
-
-  const statuses = fanoutStatuses(error);
-  if (statuses) {
-    for (const status of statuses.values()) {
-      if (property(status, 'confirmed') !== true &&
-        hasNonRetryableCondition(property(status, 'error'), seen)) {
-        return true;
-      }
-    }
-  }
-
-  if (hasAbortCause(error) || requiresCheckpointReview(error)) {
-    return true;
-  }
-
-  const errors = property(error, 'errors');
-  if (property(error, 'name') === 'AggregateError' && Array.isArray(errors) &&
-    errors.some((nested: unknown) => hasNonRetryableCondition(nested, seen))) {
-    return true;
-  }
-
-  const cause = property(error, 'cause');
-  return cause !== undefined && hasNonRetryableCondition(cause, seen);
-}
-
 function isTransientError(error: unknown, seen = new Set<object>()): boolean {
   if ((typeof error !== 'object' && typeof error !== 'function') || error === null || seen.has(error)) {
     return false;
@@ -133,7 +95,6 @@ function isTransientError(error: unknown, seen = new Set<object>()): boolean {
   seen.add(error);
 
   const name = property(error, 'name');
-  if (name === 'AbortError' || name === 'AbortErrorException') {return false;}
 
   const codeValues = [
     property(error, 'code'),
@@ -177,7 +138,7 @@ function isTransientError(error: unknown, seen = new Set<object>()): boolean {
 }
 
 export function isRetryableDestinationError(error: unknown): boolean {
-  if (hasNonRetryableCondition(error)) {
+  if (mustStopDelivery(error)) {
     return false;
   }
   const statuses = fanoutStatuses(error);
@@ -213,11 +174,13 @@ export function resolveDestinationRetry(
   if (options.shouldRetry !== undefined && typeof options.shouldRetry !== 'function') {
     throw new KafkaLakehouseError('INVALID_ARGUMENT', 'destinationRetry.shouldRetry must be a function');
   }
-  const shouldRetry = options.shouldRetry ?? isRetryableDestinationError;
+  const shouldRetry = options.shouldRetry;
   return {
     maxRetries,
     initialBackoffMs,
     maxBackoffMs,
-    shouldRetry: (error) => !hasNonRetryableCondition(error) && shouldRetry(error),
+    shouldRetry: shouldRetry
+      ? (error) => !mustStopDelivery(error) && shouldRetry(error)
+      : isRetryableDestinationError,
   };
 }
