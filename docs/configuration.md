@@ -193,6 +193,40 @@ only if it can verify every table covers the batch. In this case it reports
 zero newly inserted rows because the original row counts are uncertain.
 Otherwise it raises `SinkFanoutError` and leaves the group offset unchanged.
 
+Set `verificationTimeoutMs` on `IcebergSinkAdapter` or in the options to
+`KafkaLakehouseSink.atomicIceberg` to bound receipt and checkpoint checks.
+The default is 5,000 ms, starting at the first verification read. Each atomic
+group shares one deadline. Use a REST catalog supporting `verificationSignal`
+to include its internal retries. Other catalogs control their own transaction
+duration. After `COMMIT_STATE_UNKNOWN`, restore catalog access and read the
+durable checkpoints before resuming.
+
+## Read matching Iceberg and Delta events
+
+Use `consistentRead` for two append-only event tables that store the same
+source's topic identity, partition and offset. Read the pinned versions and
+apply the exclusive per-partition cutoff before computing balances.
+
+```ts
+import { consistentRead } from 'lakehouse-kafka';
+
+const point = await consistentRead(icebergAdapter, deltaAdapter);
+const orders = await catalog.loadTable(identifier);
+const events = await deltaTable.atVersion(point.deltaVersion);
+if (orders.metadata['table-uuid'] !== point.icebergTableUuid ||
+    events.metadata.id !== point.deltaTableId) throw new Error('Refresh the read point');
+const visible = (row) => point.includes({
+  topicIdentity: row.topic_id, partition: row.kafka_partition, offset: row.kafka_offset,
+});
+const icebergRows = (await Array.fromAsync(orders.scan({ snapshotId: point.icebergSnapshotId }))).filter(visible);
+const deltaRows = (await events.read()).filter(visible);
+```
+
+Each partition advances as both sinks confirm it. A partition present in
+just one table has cutoff zero. Retain the selected snapshots through the
+read. For materialized balances, apply this filter to the source events
+and then aggregate them.
+
 ## Retry table commits
 
 Iceberg and Delta sink adapters retry concurrent table commit conflicts. Set
@@ -221,6 +255,24 @@ broker's session timeout limits and leave room for normal processing delays.
 | `topicIdentity` | Keep this value stable. Change it after recreating the topic, and pass `acceptTopicReset` to approve the reset. |
 | `writerEpoch` | Give all consumers in one group the same value. Increase it when a replacement deployment takes over. Kafka assigns partitions; checkpoints let the new owner resume saved work. |
 | `initialization: 'allow-existing'` | Start this new stream at the chosen Kafka position even when the table already has rows. |
+
+### Direct batches
+
+Give each partition one active owner. A direct `processBatch` call reserves its
+partitions until completion. Other partitions can progress independently.
+On `PARTITION_BUSY`, wait for the active call to settle and retry from the
+confirmed position. An optional `signal` cancels mapping. Once publication
+begins, await its outcome.
+
+Direct calls cover every offset from the saved next offset (initially zero)
+through the batch maximum. Records can arrive in any order within a batch.
+On `OFFSET_GAP`, supply the missing range first. For a compacted topic or a
+nonzero starting position, pass the broker cursor from **before** the fetch.
+For example, after seeking partition 0 to offset 42, use
+`sink.processBatch(records, { readFrom: new Map([[0, 42n]]) })`.
+This certifies that the batch includes every available record from that cursor.
+Use the saved position or an earlier cursor for subsequent fetches. Both Kafka
+runners handle sparse offsets automatically.
 
 When calling `processBatch(records, { checkpoints })` directly, keep the cache
 for one source and its destination tables. The sink reuses offsets that match
@@ -296,6 +348,17 @@ replacement, verify the new table and its starting offsets, then update the
 saved ID and create a fresh adapter. By default, each adapter remembers the
 first ID it sees for its own lifetime. Older clients that omit the ID can
 continue using the default.
+
+Delta `restore(version)` rewinds Kafka offsets in the same commit as the
+files and preserves the highest writer epoch. A live adapter reports
+`OFFSET_REGRESSION` when its observed offsets move back. Restart with a fresh
+adapter and replay from the verified checkpoint. Keep the Delta log from
+the last verified sink append and retain each restore target through recovery.
+The first upgrade checks earlier history for existing Kafka markers. A
+missing history range or a restore whose markers disagree with the target
+raises `INVALID_CHECKPOINT`. Recover the history or rebuild the destination
+from a verified source position before resuming. Custom table adapters
+can expose `history` and `atVersion` for these checks.
 
 A backup can retain the same table ID and contain earlier offsets. After
 restoring it, start a fresh runner with the restored table and fresh

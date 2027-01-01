@@ -6,7 +6,7 @@ import type {
 } from './destination-retry.js';
 import { offsetBigInt } from './offset-utils.js';
 import { SinkFanoutError, type KafkaLakehouseSink, type FanoutResult } from './coordinator.js';
-import { updateCheckpoints } from './kafka-offsets.js';
+import { minimumCheckpoint, updateCheckpoints } from './kafka-offsets.js';
 import type { KafkaSinkBatchContext } from './kafka-sink-runner.js';
 import type { KafkaRecord, ResolvedKafkaSource, SinkCheckpoint } from './types.js';
 
@@ -152,7 +152,12 @@ export function createBatchBuffer({
         if (!retainCurrent()) return;
         const records = ready.flatMap((entry) => entry.records);
         try {
-          result = await sink.processBatch(records, { source: batchSource, checkpoints });
+          // A Kafka fetch covers compacted offsets and aborted transactions along the way.
+          const readFrom = new Map<number, bigint>();
+          for (const { partition } of records) {
+            if (!readFrom.has(partition)) { readFrom.set(partition, minimumCheckpoint(checkpoints, partition)); }
+          }
+          result = await sink.processBatch(records, { source: batchSource, checkpoints, readFrom });
           break;
         } catch (error) {
           if (error instanceof SinkFanoutError && ready.some(isAssigned)) {

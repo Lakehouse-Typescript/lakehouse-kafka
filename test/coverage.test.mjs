@@ -872,7 +872,7 @@ test('fan-out retains lower offsets within an unordered batch and advances throu
     record(0, base + 5n), record(1, base), record(0, base + 3n), record(0, base + 1n),
   ];
   const replay = { ...input[2], offset: String(base + 3n) };
-  const first = await sink.processBatch([...input, replay]);
+  const first = await sink.processBatch([...input, replay], { readFrom: new Map([[0, base], [1, base]]) });
   assert.equal(calls, 8);
   assert.deepEqual(first.safeOffsets, new Map([[0, base + 6n], [1, base + 1n]]));
   const rows = [3n, 1n].map((offset) => ({ id: String(base + offset) }));
@@ -882,7 +882,7 @@ test('fan-out retains lower offsets within an unordered batch and advances throu
   const next = Object.freeze([
     input[1], record(0, base + 8n), record(1, base + 2n), record(0, base + 10n),
   ]);
-  const second = await sink.processBatch(next);
+  const second = await sink.processBatch(next, { readFrom: first.safeOffsets });
   assert.equal(calls, 14);
   assert.deepEqual(second.safeOffsets, new Map([[0, base + 11n], [1, base + 3n]]));
   assert.deepEqual(catalog.appendCalls[1].rows, [8n, 2n, 10n].map((offset) => ({ id: String(base + offset) })));
@@ -1222,7 +1222,7 @@ test('a row mapper can skip a record and advance the checkpoint', async () => {
     mapRecord: () => undefined,
   }]);
 
-  const result = await coordinator.processBatch([record(0, '7')]);
+  const result = await coordinator.processBatch([record(0, '7')], { readFrom: new Map([[0, 7n]]) });
 
   assert.deepEqual(writtenRows, [SKIPPED_ROW]);
   assert.equal(result.statuses.get('filtering').insertedRows, 0);

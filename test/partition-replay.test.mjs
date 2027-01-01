@@ -44,7 +44,9 @@ test('one lagging partition keeps only its pending records in delivery order', a
     };
   });
 
-  const result = await new KafkaLakehouseSink(source, bindings).processBatch(records);
+  const result = await new KafkaLakehouseSink(source, bindings).processBatch(records, {
+    readFrom: new Map([[1, base + 2n]]),
+  });
   assert.deepEqual(result.targetOffsets, target);
   assert.deepEqual(result.safeOffsets, target);
   assert.deepEqual(mapped, [['behind', high.offset], ['behind', low.offset]]);

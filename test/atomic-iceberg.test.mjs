@@ -44,7 +44,8 @@ class Catalog {
 
   async transaction(ids, work, options) {
     assert.deepEqual(ids, tables.map(({ identifier }) => identifier));
-    assert.deepEqual(options, { retries: 0 });
+    assert.equal(options.retries, 0);
+    assert.equal(typeof options.verificationSignal, 'function');
     const attempt = ++this.attempts;
     const drafts = structuredClone(this.published);
     await work({
@@ -174,6 +175,26 @@ test('an unavailable verification read preserves the original unknown outcome', 
   };
   await assert.rejects(writer.processBatch(records), failure('COMMIT_STATE_UNKNOWN'));
   assert.equal(poisonCalls, 0);
+  assert.equal(catalog.attempts, 1);
+});
+
+test('a shared deadline bounds custom checkpoint reads even when they ignore cancellation', async () => {
+  const catalog = new Catalog();
+  for (const verificationTimeoutMs of [0, -1, 0.1, Infinity, 2 ** 31]) {
+    assert.throws(() => sink(catalog, { verificationTimeoutMs }), { code: 'INVALID_ARGUMENT' });
+  }
+  const signals = [];
+  catalog.afterCommit = () => {
+    catalog.loadTableMetadata = async (_, { signal }) => {
+      signals.push(signal);
+      return new Promise(() => {});
+    };
+    throw { code: 'COMMIT_STATE_UNKNOWN' };
+  };
+  await assert.rejects(sink(catalog, { verificationTimeoutMs: 20 }).processBatch(records), failure('COMMIT_STATE_UNKNOWN'));
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0], signals[1]);
+  assert.equal(signals[0].aborted, true);
   assert.equal(catalog.attempts, 1);
 });
 
@@ -367,7 +388,10 @@ test('a partial cherry-pick cannot advance the group across an unresolved gap', 
     }) },
   });
   const checkpoints = await writer.checkpoints();
-  await assert.rejects(writer.processBatch([records[2]], { checkpoints }), failure('INVALID_CHECKPOINT'));
+  await assert.rejects(writer.processBatch([records[2]], { checkpoints }), { code: 'OFFSET_GAP' });
+  await assert.rejects(writer.processBatch([records[2]], {
+    checkpoints, readFrom: new Map([[0, 0n]]),
+  }), failure('INVALID_CHECKPOINT'));
   assert.deepEqual(catalog.published.get('orders').rows, []);
   catalog.published.set('ledger', new Catalog().published.get('ledger'));
   await assert.rejects(writer.processBatch(records, { checkpoints }), failure('OFFSET_REGRESSION'));

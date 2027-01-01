@@ -6,6 +6,7 @@ import {
 import { isCommitConflict, waitForConflictRetry } from './sink-utils.js';
 import { deterministicCommitId } from './source-identity.js';
 import { hasWriteOutcome } from './write-outcome.js';
+import { CommitVerification, verificationTimeout } from './commit-verification.js';
 import type {
   CommitResult, IcebergCatalogLike, IcebergLocalCatalogLike, IcebergTableIdentifier,
   IcebergTransactionLike, KafkaRecord, KafkaSource, ResolvedKafkaSource, SinkBinding,
@@ -19,11 +20,11 @@ export type AtomicIcebergCatalog = IcebergLocalCatalogLike | (IcebergCatalogLike
   transaction(
     identifiers: readonly IcebergTableIdentifier[],
     work: (transaction: { table: TableDraft }) => Promise<void>,
-    options: { readonly retries: number },
+    options: { readonly retries: number; readonly verificationSignal?: () => AbortSignal },
   ): Promise<unknown>;
 });
 
-export interface AtomicIcebergTable extends Omit<IcebergSinkOptions, 'conflictRetries'> {
+export interface AtomicIcebergTable extends Omit<IcebergSinkOptions, 'conflictRetries' | 'verificationTimeoutMs'> {
   /** Unique name used in progress reports and mapping failures. */
   readonly name: string;
   readonly identifier: IcebergTableIdentifier;
@@ -34,6 +35,7 @@ function transaction(
   catalog: AtomicIcebergCatalog,
   identifiers: readonly IcebergTableIdentifier[],
   work: (table: TableDraft) => Promise<void>,
+  verification: CommitVerification,
 ): Promise<unknown> {
   if ('loadTableMetadata' in catalog) {
     // The group owns conflict retries so it can re-read all table checkpoints.
@@ -42,13 +44,14 @@ function transaction(
         throw new KafkaLakehouseError('INVALID_ARGUMENT', 'The catalog must support multi-table transactions');
       }
       return work((id) => tx.table(id));
-    }, { retries: 0 });
+    }, { retries: 0, verificationSignal: verification.signal });
   }
   return catalog.transaction(identifiers, (tx) => work((id) => localTransaction(tx.table(id))));
 }
 
 /** @internal Owns the one transaction boundary shared by all table bindings. */
 export class AtomicIcebergWriter {
+  private readonly verificationTimeoutMs: number;
   readonly bindings: readonly {
     adapter: IcebergSinkAdapter;
     identifier: IcebergTableIdentifier;
@@ -60,7 +63,9 @@ export class AtomicIcebergWriter {
     private readonly catalog: AtomicIcebergCatalog,
     tables: readonly AtomicIcebergTable[],
     private readonly conflictRetries: number,
+    timeoutMs?: number,
   ) {
+    this.verificationTimeoutMs = verificationTimeout(timeoutMs);
     if (typeof catalog?.transaction !== 'function' ||
       (!('loadTableMetadata' in catalog) && typeof catalog.loadTable !== 'function')) {
       throw new KafkaLakehouseError('INVALID_ARGUMENT', 'An Iceberg catalog with transactions is required');
@@ -105,6 +110,7 @@ export class AtomicIcebergWriter {
     }));
     for (let attempt = 0; ; attempt++) {
       const results: CommitResult[] = [];
+      const verification = new CommitVerification(this.verificationTimeoutMs);
       try {
         await transaction(this.catalog, ids, async (table) => {
           // Finish each draft before starting the next. An exception must not
@@ -121,7 +127,7 @@ export class AtomicIcebergWriter {
             }
             results.push(result);
           }
-        });
+        }, verification);
         if (results.length !== batches.length) {
           throw new KafkaLakehouseError('INVALID_CHECKPOINT', 'Incomplete Iceberg transaction');
         }
@@ -132,14 +138,17 @@ export class AtomicIcebergWriter {
       } catch (error) {
         if (hasWriteOutcome(error, 'COMMIT_STATE_UNKNOWN')) {
           // Preserve the original unknown outcome even if the verification read fails.
-          const observed = await Promise.all(this.bindings.map(async ({ adapter }) => ({
-            checkpoint: await adapter.checkpoint(source), insertedRows: 0, commitId,
-          }))).catch(() => undefined);
+          const observed = await verification.check((signal) =>
+            Promise.all(this.bindings.map(async ({ adapter }) => ({
+              checkpoint: (await adapter.readPoint(source, signal)).checkpoint, insertedRows: 0, commitId,
+            }))));
           if (observed?.every(({ checkpoint }) => covers(checkpoint, records))) return observed;
           throw error;
         }
         if (!isCommitConflict(error) || attempt >= this.conflictRetries) throw error;
         await waitForConflictRetry(attempt);
+      } finally {
+        verification.close();
       }
     }
   }

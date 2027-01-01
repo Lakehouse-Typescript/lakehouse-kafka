@@ -79,7 +79,7 @@ for (const mappingConcurrency of [1, 3, 64]) {
 test('simultaneous batches using the same record and mapper each get their own decode', async () => {
   let count = 0;
   const orders = schemaRegistryMapper({ async decode() { return message(++count); } });
-  const batch = [record(1)];
+  const batch = [record(0)];
   const sinks = [0, 1].map(() => new KafkaLakehouseSink(source, ['one', 'two'].map((name) => ({
     adapter: new Adapter(name),
     mapRecord: orders(async ({ value }) => { await setImmediate(); return { value }; }),
@@ -123,7 +123,7 @@ test('a decoder must confirm the requested reader before any sink can write', as
     const map = schemaRegistryMapper({ async decode() { return { ...message(1), reader: actual }; } }, { reader });
     const adapter = new Adapter('orders');
     const sink = new KafkaLakehouseSink(source, [{ adapter, mapRecord: map(() => assert.fail()) }]);
-    await assert.rejects(sink.processBatch([record(1)]), SinkFanoutError);
+    await assert.rejects(sink.processBatch([record(0)]), SinkFanoutError);
     assert.match(sink.statuses.get('orders').error.message, /reader orders version 2/);
     assert.equal(adapter.nextOffsets.size, 0);
   }

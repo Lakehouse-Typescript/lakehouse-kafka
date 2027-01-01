@@ -538,7 +538,7 @@ test('a recreated topic must pass the Delta reset policy before replay can skip 
     },
   }]);
   const original = writer();
-  await original.processBatch([record(0, 19)]);
+  await original.processBatch([record(0, 19)], { readFrom: new Map([[0, 19n]]) });
   const checkpoints = await original.checkpoints();
   identity = 'v2';
   await assert.rejects(original.processBatch([record(0, 0)], { checkpoints }), (error) => {

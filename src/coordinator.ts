@@ -4,12 +4,13 @@ export { SinkFanoutError } from './error-definitions.js';
 import { KafkaLakehouseError } from './errors.js';
 import { createBatchMapper } from './schema-registry.js';
 import { prepareBatch } from './batch.js';
+import { assertBatchCoverage, awaitMapping, type BatchContext } from './batch-admission.js';
 import { lowestNextOffset } from './offset-utils.js';
 import { checkTopicIdentity, resolveSource } from './source-identity.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { assertCheckpointProgress, isPickedOffset } from './iceberg-offset-ranges.js';
 import { assertCheckpointPositions, writerEpochError } from './sink-utils.js';
-import { mustStopDelivery } from './write-outcome.js';
+import { hasWriteOutcome, mustStopDelivery } from './write-outcome.js';
 import type {
   KafkaRecord,
   KafkaSource,
@@ -65,6 +66,8 @@ export interface KafkaLakehouseSinkOptions {
 }
 
 export interface AtomicIcebergSinkOptions extends KafkaLakehouseSinkOptions {
+  /** Shared by all table receipt and recovery reads. Defaults to 5000 ms. */
+  readonly verificationTimeoutMs?: number;
   /** In atomic mode only record mapping failures are eligible for quarantine. */
   readonly onPoisonBatch?: NonNullable<KafkaLakehouseSinkOptions['onPoisonBatch']>;
   /** Retries of the entire transaction after a catalog conflict. Defaults to 4. */
@@ -195,6 +198,7 @@ async function readCheckpoint(
 
 /** Coordinates lakehouse commits and reports the safe Kafka offset. */
 export class KafkaLakehouseSink {
+  private readonly activePartitions = new Set<number>();
   private readonly sinkList: readonly SinkBinding[];
   private readonly writerEpoch: bigint;
   private readonly mappingConcurrency: number;
@@ -209,7 +213,9 @@ export class KafkaLakehouseSink {
     tables: readonly AtomicIcebergTable[],
     options: AtomicIcebergSinkOptions = {},
   ): KafkaLakehouseSink {
-    const writer = new AtomicIcebergWriter(source, catalog, tables, options.conflictRetries ?? 4);
+    const writer = new AtomicIcebergWriter(
+      source, catalog, tables, options.conflictRetries ?? 4, options.verificationTimeoutMs,
+    );
     const sink = new KafkaLakehouseSink(source, writer.bindings, options);
     sink.atomicWriter = writer;
     return sink;
@@ -316,6 +322,7 @@ export class KafkaLakehouseSink {
     offsets: readonly bigint[],
     source: ResolvedKafkaSource,
     checkpoints: ReadonlyMap<string, SinkCheckpoint>,
+    signal?: AbortSignal,
   ): Promise<SinkMappingAttempt[]> {
     const attempts = this.sinkList.map(({ adapter }) => ({
       sink: adapter.name,
@@ -328,6 +335,7 @@ export class KafkaLakehouseSink {
     let next = 0;
     const mapNext = async (): Promise<void> => {
       while (next < total) {
+        signal?.throwIfAborted();
         const position = next++;
         const sinkIndex = position % this.sinkList.length;
         const recordIndex = Math.floor(position / this.sinkList.length);
@@ -421,7 +429,10 @@ export class KafkaLakehouseSink {
         let checkpoint = before.get(adapter.name);
         let error = attempt.reason;
         try {
-          checkpoint = await readCheckpoint(adapter, source);
+          // An uncertain commit has already spent its verification budget in the writer.
+          if (!hasWriteOutcome(error, 'COMMIT_STATE_UNKNOWN')) {
+            checkpoint = await readCheckpoint(adapter, source);
+          }
         } catch (cause) {
           // Keep the last known durable checkpoint when this refresh is unavailable.
           if (mustStopDelivery(cause) && !mustStopDelivery(attempt.reason)) {
@@ -440,15 +451,29 @@ export class KafkaLakehouseSink {
     return statuses;
   }
 
-  async processBatch(
-    records: readonly KafkaRecord[],
-    context?: {
-      readonly source?: ResolvedKafkaSource;
-      readonly checkpoints?: ReadonlyMap<string, SinkCheckpoint>;
-    },
+  async processBatch(records: readonly KafkaRecord[], context: BatchContext = {}): Promise<FanoutResult> {
+    context.signal?.throwIfAborted();
+    const batch = prepareBatch(records, context.source?.topic ?? this.source.topic);
+    for (const partition of batch.target.keys()) {
+      if (this.activePartitions.has(partition)) {
+        throw new KafkaLakehouseError('PARTITION_BUSY', `Partition ${partition} already has a batch in progress`);
+      }
+    }
+    for (const partition of batch.target.keys()) { this.activePartitions.add(partition); }
+    try {
+      const readFrom = context.readFrom && new Map(context.readFrom);
+      const source = context.source ?? await this.resolveSource();
+      return await this.processReserved(batch, source, context, readFrom);
+    } finally {
+      for (const partition of batch.target.keys()) { this.activePartitions.delete(partition); }
+    }
+  }
+
+  private async processReserved(
+    { unique, offsets, target }: ReturnType<typeof prepareBatch>, source: ResolvedKafkaSource,
+    context: BatchContext, readFrom: BatchContext['readFrom'],
   ): Promise<FanoutResult> {
-    const source = context?.source ?? await this.resolveSource();
-    const { unique, offsets, target } = prepareBatch(records, source.topic);
+    context.signal?.throwIfAborted();
     if (unique.length === 0) {
       const checkpoints = await this.checkpoints(source);
       const emptyTarget = new Map<number, bigint>();
@@ -525,6 +550,8 @@ export class KafkaLakehouseSink {
     // A replay is complete only if every sink covers the largest offset on
     // every partition. Keep checkpoint refresh and writer fencing above this check.
     const durable = safeOffsetsFor(target, [...before.values()]);
+    context.signal?.throwIfAborted();
+    assertBatchCoverage(unique, offsets, target, durable, before, readFrom);
     if (coversTarget(durable, target)) {
       const statuses = new Map<string, SinkProgress>();
       for (const { adapter } of this.sinkList) {
@@ -558,7 +585,10 @@ export class KafkaLakehouseSink {
     pending.length = count;
     offsets.length = count;
 
-    const mappingAttempts = await this.mapRecordsForSinks(pending, offsets, source, before);
+    const mappingAttempts = await awaitMapping(
+      this.mapRecordsForSinks(pending, offsets, source, before, context.signal), context.signal,
+    );
+    context.signal?.throwIfAborted();
     const mappingFailures = uniqueMappingFailures(mappingAttempts);
     let skipped = false;
 
@@ -603,6 +633,7 @@ export class KafkaLakehouseSink {
       }
     }
 
+    context.signal?.throwIfAborted();
     const rowsBySink = new Map(mappingAttempts.map(({ sink, rows }) => [sink, rows]));
     let attempts = await this.writeBatchToSinks(pending, rowsBySink, source, before);
     let statuses = await this.statusesFromWrites(attempts, target, before, source);

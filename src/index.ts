@@ -2,6 +2,7 @@ export { KafkaLakehouseError, getSinkErrorCode } from './errors.js';
 export type { SinkErrorCode } from './errors.js';
 export type { DestinationRetryEvent, DestinationRetryOptions } from './destination-retry.js';
 export type { AtomicIcebergCatalog, AtomicIcebergTable } from './atomic-iceberg.js';
+export type { BatchContext } from './batch-admission.js';
 export { schemaRegistryMapper } from './schema-registry.js';
 export type {
   SchemaRegistryDecoder,
@@ -12,6 +13,7 @@ export type {
 export { IcebergSinkAdapter } from './iceberg-sink.js';
 export type { IcebergSinkOptions } from './iceberg-sink.js';
 export { DeltaSinkAdapter } from './delta-sink.js';
+export { consistentRead, type ConsistentRead } from './consistent-read.js';
 export type { DeltaSinkOptions } from './delta-sink.js';
 export { KafkaLakehouseSink, SinkFanoutError } from './coordinator.js';
 export type {

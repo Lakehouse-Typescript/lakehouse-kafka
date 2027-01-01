@@ -121,14 +121,14 @@ export interface IcebergTransactionLike {
 }
 
 export interface IcebergCatalogLike {
-  loadTableMetadata(identifier: IcebergTableIdentifier): Promise<{
+  loadTableMetadata(identifier: IcebergTableIdentifier, options?: { signal: AbortSignal }): Promise<{
     readonly metadata: IcebergMetadataLike;
     readonly metadataLocation?: string;
   }>;
   transaction(
     identifier: IcebergTableIdentifier,
     work: (transaction: IcebergTransactionLike) => void | Promise<void>,
-    options?: { readonly retries?: number },
+    options?: { readonly retries?: number; readonly verificationSignal?: () => AbortSignal },
   ): Promise<unknown>;
 }
 
@@ -166,6 +166,13 @@ export interface DeltaTableLike<Row extends Record<string, unknown> = Record<str
   files?(): readonly unknown[];
   latest(): Promise<DeltaTableLike<Row>>;
   transactionVersions(prefix: string): ReadonlyMap<string, bigint>;
+  /** Expose the pinned log so an external RESTORE can be verified before replay. */
+  history?(options: { limit: number }): Promise<readonly {
+    readonly version: bigint;
+    readonly operation?: string;
+    readonly operationParameters?: unknown;
+  }[]>;
+  atVersion?(version: bigint): Promise<Pick<DeltaTableLike<Row>, 'version' | 'metadata' | 'transactionVersions'>>;
   append(rows: readonly Row[], options: DeltaAppendOptions): Promise<DeltaTableLike<Row>>;
   /** Commit all rows and markers atomically. Report conflicts without retrying stale rows. */
   appendWithTransactions?(

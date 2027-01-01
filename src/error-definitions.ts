@@ -5,6 +5,8 @@ const sinkErrorCodes = {
   INVALID_CHECKPOINT: true,
   CHECKPOINT_SINK_MISMATCH: true,
   OFFSET_REGRESSION: true,
+  OFFSET_GAP: true,
+  PARTITION_BUSY: true,
   TOPIC_RECREATED: true,
   WRITER_FENCED: true,
   CHECKPOINT_EXPIRED: true,

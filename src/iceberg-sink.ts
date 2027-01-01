@@ -46,9 +46,12 @@ import {
 } from './sink-utils.js';
 import { SKIPPED_ROW } from './skipped-row.js';
 import { hasWriteOutcome } from './write-outcome.js';
+import { CommitVerification, verificationTimeout } from './commit-verification.js';
 
 export interface IcebergSinkOptions extends SinkAdapterOptions {
   readonly branch?: string;
+  /** Shared time for receipt and checkpoint checks after publication. Defaults to 5000 ms. */
+  readonly verificationTimeoutMs?: number;
 }
 
 export function localTransaction(initial: IcebergLocalTableLike): IcebergTransactionLike {
@@ -170,6 +173,7 @@ export class IcebergSinkAdapter {
 
   private readonly branch: string;
   private readonly conflictRetries: number;
+  private readonly verificationTimeoutMs: number;
   private readonly identityGuard = new TopicIdentityResetGuard();
   private readonly observed = new Map<string, SinkCheckpoint>();
   private tableUuid: string | undefined;
@@ -188,6 +192,7 @@ export class IcebergSinkAdapter {
     this.name = settings.name;
     this.branch = options.branch ?? 'main';
     this.conflictRetries = settings.conflictRetries;
+    this.verificationTimeoutMs = verificationTimeout(options.verificationTimeoutMs);
   }
 
   async resolvedSource(): Promise<ResolvedKafkaSource> {
@@ -195,9 +200,16 @@ export class IcebergSinkAdapter {
   }
 
   async checkpoint(source?: ResolvedKafkaSource): Promise<SinkCheckpoint> {
+    return (await this.readPoint(source)).checkpoint;
+  }
+
+  /** @internal Read the selected branch head and its checkpoint from one metadata response. */
+  async readPoint(source?: ResolvedKafkaSource, signal?: AbortSignal) {
     const resolved = source ?? await this.resolvedSource();
-    const { metadata } = await this.catalog.loadTableMetadata(this.identifier);
-    return (await this.checkpointStateForMetadata(resolved, metadata)).checkpoint;
+    const { metadata } = await this.catalog.loadTableMetadata(this.identifier, signal && { signal });
+    signal?.throwIfAborted();
+    const { checkpoint } = await this.checkpointStateForMetadata(resolved, metadata);
+    return { source: resolved, checkpoint, snapshotId: icebergHead(metadata, this.branch), tableUuid: metadata['table-uuid'] };
   }
 
   /** @internal Remember a durable read or a published transaction, never its draft. */
@@ -348,6 +360,7 @@ export class IcebergSinkAdapter {
     let committedCheckpoint: SinkCheckpoint | undefined;
 
     for (let attempt = 0; ; attempt += 1) {
+      const verification = new CommitVerification(this.verificationTimeoutMs);
       committedCheckpoint = undefined;
       let insertedRows = 0;
       try {
@@ -362,7 +375,7 @@ export class IcebergSinkAdapter {
               committedCheckpoint = staged.checkpoint;
             }
           },
-          { retries: 0 },
+          { retries: 0, verificationSignal: verification.signal },
         );
         // Older Iceberg clients can silently ignore an empty append.
         const verifyEmpty = committedCheckpoint !== undefined && insertedRows === 0;
@@ -381,7 +394,8 @@ export class IcebergSinkAdapter {
         if (hasWriteOutcome(error, 'COMMIT_STATE_UNKNOWN')) {
           // A failed verification read must not turn an uncertain write into
           // a retryable read error or make it eligible for onPoisonBatch.
-          const checkpoint = await this.checkpoint(resolved).catch(() => undefined);
+          const checkpoint = await verification.check(async (signal) =>
+            (await this.readPoint(resolved, signal)).checkpoint);
           if (checkpoint && covers(checkpoint, records)) {
             return { checkpoint, insertedRows: 0, commitId };
           }
@@ -392,6 +406,8 @@ export class IcebergSinkAdapter {
           continue;
         }
         throw error;
+      } finally {
+        verification.close();
       }
     }
   }

@@ -1,4 +1,5 @@
 import { KafkaLakehouseError } from './errors.js';
+import { verificationId, verifyDeltaRestores } from './delta-restore.js';
 import { assertRecordsMatchTopic, deduplicateRecordsWithRows } from './batch.js';
 import {
   deltaAppId,
@@ -76,7 +77,7 @@ function versionState<Row extends Record<string, unknown>>(
     if (value.topicIdentity !== source.topicIdentity) {
       continue;
     }
-    if (value.nextOffset > (nextOffsets.get(value.partition) ?? 0n)) {
+    if (value.nextOffset > (nextOffsets.get(value.partition) ?? -1n)) {
       nextOffsets.set(value.partition, value.nextOffset);
     }
   }
@@ -166,10 +167,16 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
   }
 
   async checkpoint(source?: ResolvedKafkaSource): Promise<SinkCheckpoint> {
+    return (await this.readPoint(source)).checkpoint;
+  }
+
+  /** @internal Capture the version and offsets under the same adapter lock. */
+  async readPoint(source?: ResolvedKafkaSource) {
     const resolved = source ?? await this.resolvedSource();
     return this.withOperationLock(async () => {
       this.table = this.checkedTable(await this.table.latest());
-      return this.checkpointFromCurrentTable(resolved);
+      const checkpoint = await this.checkpointFromCurrentTable(resolved);
+      return { source: resolved, checkpoint, version: this.table.version, tableId: this.tableId };
     });
   }
 
@@ -192,6 +199,7 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
   ): Promise<SinkCheckpoint> {
     this.assertTransactionMarkersRetained();
     const state = versionState(this.table, resolved);
+    if (state.initialized) { await verifyDeltaRestores(this.table, resolved); }
     // Restoring an older copy can preserve the table ID while removing committed records.
     const stream = deltaIdentityPrefix(resolved);
     const previous = this.observed.get(stream);
@@ -296,6 +304,9 @@ export class DeltaSinkAdapter<Row extends Record<string, unknown> = Record<strin
         transactions.push({ appId: deltaAppId(source, writerEpoch, partition), version: next });
       }
       if (!transactions.length) { return 0; }
+      if (this.table.history && this.table.appendWithTransactions) {
+        transactions.push({ appId: verificationId(source), version: this.table.version + 1n });
+      }
       try {
         let updated: DeltaTableLike<Row>;
         if (transactions.length === 1) {
