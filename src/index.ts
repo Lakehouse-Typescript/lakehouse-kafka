@@ -24,7 +24,10 @@ export type {
 export { kafkaJsOffsetBounds, kafkaJsOffsetsAtTimestamp, runKafkaJsSink } from './kafka-js.js';
 export type {
   KafkaJsAdminLike,
+  KafkaJsBatchLike,
   KafkaJsConsumerLike,
+  KafkaJsEachBatchLike,
+  KafkaJsMessageLike,
   KafkaJsRunnerOptions,
   KafkaJsTopicOffsetLike,
 } from './kafka-js.js';
@@ -43,22 +46,33 @@ export type {
   KafkaClientRunnerOptions,
 } from './kafka-client.js';
 export type { KafkaSinkInitialOffset, KafkaSinkRunnerOptions } from './kafka-sink-runner.js';
+export type { KafkaGroupOffset } from './kafka-offset-committer.js';
+export type { SinkAdapterOptions } from './sink-utils.js';
 export type {
   CommitResult,
+  DeltaAppendOptions,
   DeltaTableLike,
+  IcebergAppendOptions,
   IcebergCatalogLike,
   IcebergLocalCatalogLike,
   IcebergLocalTableLike,
+  IcebergMetadataLike,
+  IcebergSnapshotLike,
   IcebergTableIdentifier,
+  IcebergTransactionLike,
+  KafkaHeaders,
+  KafkaHeaderValue,
   KafkaOffset,
   KafkaRecord,
   KafkaSource,
   OffsetBounds,
+  OffsetRange,
   ResolvedKafkaSource,
   RowMapper,
   SinkAdapter,
   SinkBinding,
   SinkCheckpoint,
+  SourceCheckpointOptions,
   TopicIdentity,
   TopicResetApproval,
 } from './types.js';

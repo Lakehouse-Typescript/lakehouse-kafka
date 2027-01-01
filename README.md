@@ -2,7 +2,7 @@
 
 Write Kafka records to Apache Iceberg, Delta Lake, Apache Paimon and embedded Cassandra from Kafka Platform or KafkaJS. Each table saves its partition offsets with the data. The consumer group advances once every destination confirms the batch.
 
-Node.js 22.15+ · [`lakehouse-kafka` on npm](https://www.npmjs.com/package/lakehouse-kafka) · [Quick start](#quick-start-iceberg) · [Next step](#check-a-restart) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`lakehouse-kafka` on npm](https://www.npmjs.com/package/lakehouse-kafka) · [Quick start](#quick-start-iceberg) · [Install from source](#install-from-source) · [Next step](#check-a-restart) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start (Iceberg)
 
@@ -43,6 +43,18 @@ Run `node orders.mjs` to print `2n`. The checkpoint stores the next offset to re
 ## Check a restart
 
 The [Kafka sink walkthrough](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/kafka-to-lakehouse.md) follows the same records through a table commit and a consumer checkpoint. Compare the next offset with the last written offset for each partition.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command imports `IcebergSinkAdapter` from the archive and prints its name.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+(cd "$app" && node --input-type=module -e "import { IcebergSinkAdapter } from 'lakehouse-kafka'; console.log(IcebergSinkAdapter.name)")
+```
 
 ## Guides
 
