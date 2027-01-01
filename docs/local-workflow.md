@@ -1,8 +1,44 @@
 # Local Kafka to Iceberg and Delta
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start-iceberg) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Replay CloudEvents](#replay-cloudevents) · [Start the local services](#start-the-local-services) · [Install the packages](#install-the-packages) · [Create the tables](#create-the-tables) · [Produce records](#produce-records) · [Run both sinks](#run-both-sinks) · [Exercise Arrow exchange endurance](#exercise-arrow-exchange-endurance) · [Verify broker recovery](#verify-broker-recovery)
+
 This guide runs a local Kafka broker, an Iceberg REST catalog, and a Node.js
 consumer that writes each Kafka record to Iceberg and Delta Lake. Use Node.js
 22.15 or later for both table packages.
+
+## Replay CloudEvents
+
+Run the [order example](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/examples/cloud-orders.mjs)
+from the `lakehouse-kafka` checkout with Node.js 24 and npm. The helper packs
+six sibling checkouts with their development dependencies installed.
+It uses `cloudevents-typescript`, `kafka-platform`, `iceberg-typescript`,
+`delta typescript`, `duckdb-typescript` and `lakehouse-kafka`.
+
+```sh
+./examples/run-cloud-orders.sh
+```
+
+The example sends one binary and one structured CloudEvent to a temporary
+Kafka broker. The order IDs travel as strings and become 64-bit integers
+at ingestion, keeping 9007199254740992 and 9007199254740993 distinct.
+
+Both tables save offset 2. The example reopens the sinks and replays the
+same records before committing the consumer group offset. Each sink reports
+zero new rows on replay. DuckDB joins both tables by ID and checks every price.
+The final line reads `Iceberg and Delta agree on two orders totaling 470 cents after replay.`
+
+For an independent check, run the same example with PyIceberg and delta-rs.
+Each reader opens the committed table through its own metadata and verifies
+both IDs and prices. Set `REFERENCE_PYTHON` to a Python environment with
+the following packages.
+
+```sh
+python3 -m venv /tmp/cloud-orders-env
+/tmp/cloud-orders-env/bin/python -m pip install 'pyiceberg[pyarrow]' 'deltalake>=1.8'
+REFERENCE_PYTHON=/tmp/cloud-orders-env/bin/python ./examples/run-cloud-orders.sh
+```
 
 ## Start the local services
 

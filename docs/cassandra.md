@@ -1,5 +1,7 @@
 # Keep the latest order in embedded Cassandra
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start-iceberg) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 A Delta table can keep every order event while an embedded Cassandra table
 serves the most recent value by primary key. Both destinations can read the
 same [decoded Kafka record](schema-registry.md). Each stores its own progress.

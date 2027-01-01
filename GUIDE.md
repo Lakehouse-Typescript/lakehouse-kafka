@@ -1,6 +1,6 @@
 # Kafka consumers, lakehouse sinks and checkpoints
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start-iceberg) · [Features](FEATURES.md)
 
 - [Data flow](#data-flow)
 - [Install](#install)

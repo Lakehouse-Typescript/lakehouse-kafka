@@ -1,5 +1,7 @@
 # Decode a Kafka record once for multiple tables
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start-iceberg) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use `schemaRegistryMapper` with `SchemaRegistrySerde` to read Confluent-framed
 Avro, JSON Schema, or Protobuf messages. The decoder uses the writer schema ID
 in each frame, so a batch can contain several schema versions.

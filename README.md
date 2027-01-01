@@ -2,11 +2,11 @@
 
 Write Kafka records to Apache Iceberg, Delta Lake, Apache Paimon and embedded Cassandra from Kafka Platform or KafkaJS. Each table saves its partition offsets with the data. The consumer group advances once every destination confirms the batch.
 
-Node.js 22.15+ · [`lakehouse-kafka` on npm](https://www.npmjs.com/package/lakehouse-kafka) · [Quick start](#quick-start-iceberg) · [Install from source](#install-from-source) · [Next step](#check-a-restart) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`lakehouse-kafka` on npm](https://www.npmjs.com/package/lakehouse-kafka) · [Quick start](#quick-start-iceberg) · [Install from source](#install-from-source) · [Check a restart](#check-a-restart) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start (Iceberg)
 
-Start in a fresh directory. You can try the sink with two sample records and a local SQLite catalog.
+Write two records to Iceberg and check that the sink saves offset `2` for the next read. Start in a fresh directory with a local SQLite catalog.
 
 ```sh
 npm install lakehouse-kafka@latest iceberg-typescript@latest
@@ -46,7 +46,7 @@ The [Kafka sink walkthrough](https://github.com/Lakehouse-Typescript/lakehouse-e
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command imports `IcebergSinkAdapter` from the archive and prints its name.
+Run these commands from the repository root to test the package in a temporary project. The final command prints `IcebergSinkAdapter`, confirming that the installed package exports it.
 
 ```sh
 npm install

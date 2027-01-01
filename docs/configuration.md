@@ -1,5 +1,9 @@
 # Consumer configuration
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start-iceberg) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Kafka terms](#kafka-terms) · [Choose where reading starts](#choose-where-reading-starts) · [Choose when to write a batch](#choose-when-to-write-a-batch) · [Atomic Iceberg writes](#atomic-iceberg-writes) · [Read matching Iceberg and Delta events](#read-matching-iceberg-and-delta-events) · [Retry table commits](#retry-table-commits) · [Keep source settings stable](#keep-source-settings-stable) · [Configure Kafka Platform group assignment](#configure-kafka-platform-group-assignment) · [Stop the consumer](#stop-the-consumer)
+
 Use these settings to choose where reading starts, how often records are
 written, and how a pipeline resumes after a restart.
 

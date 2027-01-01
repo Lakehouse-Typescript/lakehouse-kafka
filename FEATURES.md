@@ -1,6 +1,6 @@
 # Lakehouse Kafka features
 
-[Quick start](README.md#quick-start-iceberg) · [lakehouse-kafka](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start-iceberg) · [Guide](GUIDE.md)
 
 ## Consume records
 

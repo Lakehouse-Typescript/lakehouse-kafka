@@ -1,5 +1,7 @@
 # Resume a Paimon stream
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start-iceberg) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use a Paimon append table to retain every event or a primary-key table to
 keep the current row for each key. Both accept the same adapter. The
 [restart example](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/examples/paimon.mjs)
