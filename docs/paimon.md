@@ -61,8 +61,8 @@ as `expectedStreamId` to detect a replacement stream across restarts.
 including across compaction and unrelated writes. Retain snapshot history
 through that checkpoint so a new reader can find it.
 
-If a snapshot is missing or an append returns without a matching checkpoint
-in a newer snapshot, the runner stops and leaves the group offset in place.
+If the snapshot history has a gap or a newer snapshot omits a matching checkpoint
+after an append, the runner stops and leaves the group offset in place.
 Restore any missing history and open the table again. Check
 `await adapter.checkpoint()` before restarting the consumer. A lost response
 can mean the rows are already in the table.

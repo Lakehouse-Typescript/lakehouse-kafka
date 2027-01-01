@@ -251,7 +251,7 @@ topic reset, it looks up offsets again for the new topic identity.
 
 `destinationRetry: { maxRetries: 2 }` allows one initial attempt and up to
 two retries for a transient destination error. Suppose Iceberg confirms
-the batch but Delta stays unavailable. On exhaustion, inspect the
+the batch while Delta remains offline. On exhaustion, inspect the
 `SinkFanoutError` before deciding what to replay.
 
 ```js

@@ -39,13 +39,13 @@ pipeline. Add the second sink only when the same records should be written to
 both formats. Iceberg SQL and Catalog are useful for queries and REST catalog
 service, and the lakehouse writer connects through the Iceberg client API.
 
-Timestamp lookbacks initialize partitions without a sink checkpoint or an
-explicit `initialOffsets` entry. Saved checkpoints and explicit starting
+Timestamp lookbacks initialize partitions when both the sink checkpoint and
+the explicit `initialOffsets` entry are absent. Saved checkpoints and explicit starting
 offsets keep their established precedence. When the lookback is later than all
 records in a partition, `fetchOffsetBounds` supplies that partition's current
 end offset.
 
-If any sink lacks a checkpoint for a partition, the runner checks the fetch
+If any sink still needs a checkpoint for a partition, the runner checks the fetch
 position against the earliest position needed across sinks. A fetch below
 that position triggers a seek. If Kafka still fetches from an earlier offset
 after the seek, the runner raises `BROKER_OFFSET_BEHIND` before mapping any
@@ -88,8 +88,8 @@ needs to choose the wait.
 
 With Kafka Platform, `runKafkaClientSink` also flushes as soon as every
 partition in the current concurrent group has queued its records or finished.
-The client waits for those writes before delivering another group, so waiting
-longer cannot fill the batch. KafkaJS continues to use the size and time limits.
+The client waits for those writes before delivering another group, so the
+batch is complete at that point. KafkaJS continues to use the size and time limits.
 
 When a run processes a bounded set of records, it may finish below the record
 threshold. Set a shorter wait if that final batch should reach the table sooner:
@@ -138,9 +138,9 @@ retention setting or an unconfirmed table commit. These failures bypass
 previous offset. Check each table's durable checkpoint before restarting.
 If a table saved the rows before the response was lost, replay skips those rows.
 
-Use `onPoisonBatch` for bad records and write failures with a known outcome.
+Use `onPoisonBatch` for malformed records and write errors with a known outcome.
 Custom adapters should return a specific transient error for a retryable
-failure. Reserve `SINK_COMMIT_FAILED` for a commit the adapter cannot confirm.
+failure. Reserve `SINK_COMMIT_FAILED` for a commit whose status is uncertain.
 For a `SinkFanoutError`, the runner checks the failures of the individual
 destinations.
 
@@ -269,7 +269,7 @@ branch’s checkpoint property even if you remove the branch itself.
 On `CHECKPOINT_EXPIRED`, restore the branch history containing the Kafka
 checkpoint before resuming. Keep older writers’ checkpoint snapshots until
 the upgraded writer commits. Use `initialization: 'allow-existing'` to start
-a new stream on existing data. With incomplete history, a checkpoint property
+a new stream on existing data. With partial history, a checkpoint property
 on any branch identifies an existing stream, including after branch removal.
 Give an independent pipeline its own `sourceId`.
 
@@ -301,7 +301,7 @@ A backup can retain the same table ID and contain earlier offsets. After
 restoring it, start a fresh runner with the restored table and fresh
 checkpoints. For direct `processBatch` calls, read `await adapter.checkpoint()`
 and replay each partition from its `nextOffsets` entry. Use your configured
-starting position for a partition with no marker. Check that Kafka still
+starting position for a partition awaiting its first marker. Check that Kafka still
 retains those offsets before replaying.
 
 ## Configure Kafka Platform group assignment
