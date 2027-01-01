@@ -12,7 +12,7 @@ interface Token {
   readonly value: string | null;
 }
 
-/** A synchronous keyspace session from @lakehouse-typescript/cassandra-typescript. */
+/** A synchronous keyspace session from cassandra-typescript. */
 export interface CassandraStreamSession {
   readStreamCheckpoint(table: string, key: string): Token;
   commitStreamBatch(table: string, key: string, expected: Token, nextValue: string,

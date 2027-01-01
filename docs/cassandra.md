@@ -5,7 +5,7 @@ serves the most recent value by primary key. Both destinations can read the
 same [decoded Kafka record](schema-registry.md). Each stores its own progress.
 
 Use a keyspace session from a local build of
-`@lakehouse-typescript/cassandra-typescript` with `readStreamCheckpoint` and
+`cassandra-typescript` with `readStreamCheckpoint` and
 `commitStreamBatch`. Create the table once.
 
 ```sql
