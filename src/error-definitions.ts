@@ -75,3 +75,12 @@ export function unconfirmedProgress(
 ): SinkProgress[] {
   return [...statuses.values()].filter(({ confirmed }) => !confirmed);
 }
+
+export function isSinkFanoutError<Value extends SinkFanoutError['code']>(
+  error: unknown, code: Value, ...others: Value[]
+): error is SinkFanoutError & { readonly code: Value };
+export function isSinkFanoutError(error: unknown, ...codes: SinkFanoutError['code'][]): error is SinkFanoutError;
+export function isSinkFanoutError(error: unknown, ...codes: SinkFanoutError['code'][]): error is SinkFanoutError {
+  return error instanceof SinkFanoutError &&
+    (codes.length === 0 || codes.includes(error.code));
+}
