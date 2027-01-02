@@ -1,6 +1,6 @@
-# Lakehouse Kafka
+# Lakehouse Kafka - Kafka sinks for Iceberg, Delta Lake and Apache Paimon
 
-Write Kafka records to Apache Iceberg, Delta Lake, Apache Paimon and embedded Cassandra from Kafka Platform or KafkaJS. Each table saves its partition offsets with the data. The consumer group advances once every destination confirms the batch.
+Use Kafka Platform or KafkaJS to write each batch to one or more tables, including embedded Cassandra tables. Each table saves its partition offsets with the data. The consumer group advances once every destination confirms the batch.
 
 Node.js 22.15+ · [`lakehouse-kafka` on npm](https://www.npmjs.com/package/lakehouse-kafka) · [Quick start](#quick-start-iceberg) · [Install from source](#install-from-source) · [Check a restart](#check-a-restart) · [Features](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
